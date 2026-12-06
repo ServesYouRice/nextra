@@ -78,6 +78,14 @@ function parseBoolEnv(value, fallback = false) {
     return fallback;
 }
 
+// A port that is off unless set: null when the value is empty, the number when it is all digits, and the text
+// otherwise, so that validateConfig names what it refuses.
+function parseOptionalPortEnv(value) {
+    const text = String(value ?? '').trim();
+    if (!text) return null;
+    return /^\d+$/.test(text) ? Number(text) : text;
+}
+
 function parseTrustProxy(value) {
     if (value === undefined || value === null || value === '') return false;
     const normalized = String(value).trim().toLowerCase();
@@ -191,6 +199,10 @@ const config = {
     PORT: parseIntEnv(process.env.PORT, 3000),
     BIND_HOST: bindHost,
     OPEN_BROWSER: parseBoolEnv(process.env.OPEN_BROWSER, isPackagedRuntime),
+    // An internal listener on every interface for a firewall agent that opens the media port only to the clients
+    // using it: GET /peers with PEERS_TOKEN as its bearer token (lib/mediaPeers.js). Off unless PEERS_PORT is set.
+    PEERS_PORT: parseOptionalPortEnv(process.env.PEERS_PORT),
+    PEERS_TOKEN: (process.env.PEERS_TOKEN || '').trim(),
 
     // HTTPS - self-signed cert auto-generated and cached here
     LOCAL_HTTPS: parseBoolEnv(process.env.LOCAL_HTTPS, false),
@@ -449,6 +461,17 @@ function validateConfig(value) {
     }
     if (value.OPERATOR_TOKEN && value.OPERATOR_TOKEN.length < 32) {
         throw new Error('Invalid OPERATOR_TOKEN: use at least 32 high-entropy characters.');
+    }
+    if (value.PEERS_PORT !== null) {
+        if (!Number.isInteger(value.PEERS_PORT) || value.PEERS_PORT < 1 || value.PEERS_PORT > 65535) {
+            throw new Error(`Invalid PEERS_PORT: expected a whole number from 1 to 65535, received ${value.PEERS_PORT}.`);
+        }
+        if (value.PEERS_PORT === value.PORT) {
+            throw new Error(`Invalid PEERS_PORT: it must differ from PORT (${value.PORT}).`);
+        }
+        if (value.PEERS_TOKEN.length < 32) {
+            throw new Error('Invalid PEERS_TOKEN: PEERS_PORT requires a token of at least 32 high-entropy characters.');
+        }
     }
     if (value.ALLOW_INSECURE_TRUSTED_LAN_RELAY && !value.TRUSTED_LAN_CIDRS) {
         throw new Error('Invalid ALLOW_INSECURE_TRUSTED_LAN_RELAY: declare TRUSTED_LAN_CIDRS first.');
