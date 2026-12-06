@@ -63,8 +63,6 @@ const {
     setMediaLifecycle: setWhipMediaLifecycle,
 } = require('./lib/whipRoutes');
 const { createWhepRouter } = require('./lib/whepRoutes');
-const { PEERS_BIND_HOST, createPeersServer, listMediaPeers } = require('./lib/mediaPeers');
-const { sessionRegistry } = require('./lib/sessionRegistry');
 const { warmNvencProbe, getNvencProbeStatus } = require('./lib/ffmpegRelay');
 const { findAvailablePort } = require('./lib/portResolver');
 const {
@@ -115,8 +113,6 @@ let runtimeWhipHttpPort = config.WHIP_HTTP_PORT;
 let whipHttpStatus = config.WHIP_ENABLED ? 'starting' : 'disabled';
 let whipHttpError = '';
 let whipHttpServer = null;
-// The internal listener a firewall agent polls (PEERS_PORT), while it runs.
-let peersServer = null;
 // What server.address() reported once each listener was up. URLs for clients on
 // this machine follow it, because 'localhost' may have bound ::1 or 127.0.0.1.
 let boundAppAddress = null;
@@ -1385,11 +1381,6 @@ function cleanupGlobalResources() {
     }
     boundWhipAddress = null;
 
-    if (peersServer) {
-        try { peersServer.close(); } catch { }
-        peersServer = null;
-    }
-
     if (worker) {
         try { worker.close(); } catch { }
         worker = null;
@@ -1500,29 +1491,6 @@ async function startWhipHttpServer(whipRouter) {
         setWhipHttpRuntimeState('error', message);
         console.log('');
     }
-}
-
-// The listener a firewall agent polls for the client addresses that use the media port (lib/mediaPeers.js), each
-// resolved as the rate limits and the sign-in lockout resolve it. It starts before the app listener, and a port it
-// cannot bind stops the start: an agent that cannot read the list admits nobody to the media port.
-async function startPeersServer(io) {
-    const server = createPeersServer({
-        token: config.PEERS_TOKEN,
-        listPeers: () => listMediaPeers(sessionRegistry.rooms, (socketId) => {
-            const socket = io.sockets.sockets.get(socketId);
-            return socket ? getSocketHandshakeIp(socket) : '';
-        }),
-    });
-    try {
-        await listenServer(server, config.PEERS_PORT, PEERS_BIND_HOST);
-    } catch (err) {
-        throw new Error(`The peers listener could not use PEERS_PORT ${config.PEERS_PORT}: ${err.message}`, { cause: err });
-    }
-    server.on('error', (err) => {
-        console.error(`[Peers] Listener error: ${err.message}`);
-    });
-    peersServer = server;
-    console.log(`[Startup] Peers listener on ${PEERS_BIND_HOST}:${config.PEERS_PORT} (GET /peers with PEERS_TOKEN)`);
 }
 
 (async () => {
@@ -1673,7 +1641,7 @@ async function startPeersServer(io) {
     // Media is still encrypted via DTLS/WebRTC.
     let whipRouter = null;
     if (config.WHIP_ENABLED) {
-        whipRouter = createWhipRouter(result.router, { isAllowedOrigin: isAllowedSocketOrigin, getClientIp: getRequestClientIp });
+        whipRouter = createWhipRouter(result.router, { isAllowedOrigin: isAllowedSocketOrigin });
         if (config.PUBLIC_WHIP_ENABLED) {
             app.use('/whip', createWhipRouter(result.router, {
                 isAllowedOrigin: isAllowedSocketOrigin,
@@ -1787,7 +1755,6 @@ async function startPeersServer(io) {
         listObsEncoders: (socket) => (getSocketClientClassification(socket).kind === 'loopback' ? listObsVideoEncoders() : null),
     });
     startJoinCleanup();
-    if (config.PEERS_PORT !== null) await startPeersServer(io);
 
     appServer.on('error', (err) => {
         handleAppServerError(err).catch((handlerError) => {

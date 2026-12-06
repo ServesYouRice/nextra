@@ -116,7 +116,6 @@ docker run -d --name nextra --restart unless-stopped --network host \
 - Put a reverse proxy that ends TLS in front of port 3000 and keep that port closed to the internet. Set `SHARE_BASE_URL` to the public address, and name the proxy in `TRUSTED_PROXY_CIDRS` when it does not run on this machine's loopback.
 - Keep `TRUST_PROXY=1` when that reverse proxy is the only one in front of Nextra (the host name points straight at the server, for example a DNS-only record). Set `TRUST_PROXY=2` only when a CDN proxy such as Cloudflare's also sits in front of it: with 2 and no second proxy, Nextra believes an address the viewer wrote, and the per-viewer limits such as the sign-in lockout can be dodged.
 - The host signs in from another computer with the host password: see [Hosting from another computer](#hosting-from-another-computer).
-- To open the media port only to the people using it, set `PEERS_PORT` and `PEERS_TOKEN` and let a firewall agent poll that port. Nextra then answers `GET /peers` there, with `Authorization: Bearer <PEERS_TOKEN>`, with `{"v":1,"peers":["203.0.113.7"]}`: the IPv4 address of the signed-in host while it is connected, of every viewer in a room, and of every OBS (WHIP) and WHEP session, resolved as the rate limits resolve it, at most 64 and the hosts and OBS first. An address is in the list from the moment its connection joins a room or its session starts until it leaves, disconnects or ends, or the room ends. The listener takes every interface, so let only the agent reach it (a network policy or a firewall rule). The main port does not serve `/peers`, and Nextra logs no address from the list and never the token.
 - The image sets `EXTERNAL_SUPERVISOR=true`, so a media-engine crash ends the container and the restart policy starts a new one. It runs as a non-root user on a read-only root, and `/healthz` and `/readyz` serve health checks.
 - `npm run release:image` is the local release. It runs every check, builds the image tagged with the commit, starts it locked down, and scans it; a fixable high or critical finding stops it. Add `-- --push` to publish the image and print its digest.
 
@@ -349,8 +348,6 @@ Copy `.env.example` to `.env` and edit as needed. Key options:
 | `OPEN_BROWSER` | `false` from source, `true` in packaged builds | Open the host page automatically on startup or duplicate launch |
 | `LOCAL_HTTPS` | `false` | Serve the local app over self-signed HTTPS instead of HTTP |
 | `HTTPS_CERT_DIR` | `./certs` | TLS certificate directory when `LOCAL_HTTPS=true` |
-| `PEERS_PORT` | - | Port of an internal listener, on every interface, for a firewall agent that opens the media port only to the people using it: it answers `GET /peers` with their IPv4 addresses (see [Host (Server)](#host-server)). Off unless set; it must differ from `PORT` and needs `PEERS_TOKEN` |
-| `PEERS_TOKEN` | - | The bearer token for `PEERS_PORT`: at least 32 high-entropy characters. With `PEERS_PORT` set and no valid token, Nextra refuses to start |
 | `EXTERNAL_SUPERVISOR` | `false` | Set to `true` when a service manager, systemd or a container restart policy restarts Nextra after it exits. A media-engine (mediasoup worker) crash then ends the process with exit code 1 and Nextra starts no replacement of its own. See [Operations and supported scale](#operations-and-supported-scale) |
 
 ### OBS / WHIP
