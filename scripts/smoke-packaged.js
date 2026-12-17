@@ -63,11 +63,17 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 5000, read = 'non
     if (read !== 'json' && read !== 'text' && read !== 'none') {
         throw new TypeError(`Unknown response read mode: ${read}`);
     }
+    // Playwright and Windows process enumeration block this process's event loop. An idle
+    // keep-alive socket can close meanwhile, before fetch gets to observe it; a shutdown POST
+    // on that stale socket can reset without ever reaching the server. Keep no idle sockets
+    // between smoke requests. A reset alone is still not proof that the server exited.
+    const headers = new Headers(options.headers);
+    headers.set('Connection', 'close');
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     const signal = options.signal ? AbortSignal.any([controller.signal, options.signal]) : controller.signal;
     try {
-        const response = await fetch(url, { ...options, signal });
+        const response = await fetch(url, { ...options, headers, signal });
         let body = null;
         if (read === 'json') {
             body = await response.json();
