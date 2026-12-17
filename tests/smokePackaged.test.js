@@ -70,16 +70,20 @@ server.on('connection', (socket) => {
 
 let baseUrl;
 
-test.before(async () => {
+// Start only for tests using this fixture, so process/HTTP-mock tests can also run
+// in a sandbox that cannot bind ports. A failed bind still fails its requesting test.
+async function startHttpFixture() {
+    if (baseUrl) return;
     await new Promise((resolve, reject) => {
         server.once('error', reject);
         server.listen(0, '127.0.0.1', resolve);
     });
     baseUrl = `http://127.0.0.1:${server.address().port}`;
-});
+}
 
 test.after(async () => {
     for (const socket of sockets) socket.destroy();
+    if (!server.listening) return;
     await new Promise((resolve) => server.close(resolve));
 });
 
@@ -105,6 +109,7 @@ test('requiring smoke-packaged.js exports its helpers and does not run the smoke
 });
 
 test('fetchWithTimeout returns the status, ok flag and parsed body of a finished response', async () => {
+    await startHttpFixture();
     const json = await smoke.fetchWithTimeout(`${baseUrl}/ok-json`, {}, 2000, 'json');
     assert.deepEqual(json, { status: 200, ok: true, body: { status: 'ready' } });
 
@@ -123,14 +128,44 @@ test('fetchWithTimeout returns the status, ok flag and parsed body of a finished
 });
 
 test('fetchWithTimeout rejects a body that is not JSON, as response.json() did', async () => {
+    await startHttpFixture();
     await assert.rejects(smoke.fetchWithTimeout(`${baseUrl}/not-json`, {}, 2000, 'json'), SyntaxError);
 });
 
 test('fetchWithTimeout rejects an unknown read mode before it sends anything', async () => {
-    await assert.rejects(smoke.fetchWithTimeout(`${baseUrl}/ok-json`, {}, 2000, 'blob'), TypeError);
+    await assert.rejects(smoke.fetchWithTimeout('http://127.0.0.1/ok-json', {}, 2000, 'blob'), TypeError);
+});
+
+test('smoke HTTP requests close their connections and preserve caller headers and signals (no ports)', async (t) => {
+    const controller = new AbortController();
+    const inputs = [
+        { authorization: 'Bearer smoke', Connection: 'keep-alive' },
+        [['authorization', 'Bearer smoke']],
+        new Headers({ authorization: 'Bearer smoke' }),
+    ];
+    const calls = [];
+    t.mock.method(globalThis, 'fetch', async (_url, options) => {
+        calls.push(options);
+        return Response.json({ status: 'ready' });
+    });
+    for (const headers of inputs) {
+        await smoke.fetchWithTimeout('http://127.0.0.1/readyz', { headers, signal: controller.signal }, 1000, 'json');
+    }
+    await smoke.fetchWithTimeout('http://127.0.0.1/api/test/shutdown', { method: 'POST', signal: controller.signal });
+    assert.equal(calls.length, 4);
+    for (const [index, options] of calls.entries()) {
+        assert.equal(options.headers.get('connection'), 'close');
+        if (index < inputs.length) assert.equal(options.headers.get('authorization'), 'Bearer smoke');
+        assert.equal(options.signal.aborted, false);
+    }
+    assert.equal(inputs[0].Connection, 'keep-alive', 'caller headers were not mutated');
+    assert.equal(calls[3].method, 'POST');
+    controller.abort();
+    assert.ok(calls.every((options) => options.signal.aborted), 'caller abort still reaches each request');
 });
 
 test('the JSON read gives up at the timeout when the server sends headers and never ends the body', async () => {
+    await startHttpFixture();
     for (const route of ['headers-only-then-stall', 'partial-body-then-stall']) {
         const { error, ms } = await timed(smoke.fetchWithTimeout(`${baseUrl}/${route}`, {}, 300, 'json'));
         assert.ok(error, `${route}: the read must reject`);
@@ -140,6 +175,7 @@ test('the JSON read gives up at the timeout when the server sends headers and ne
 });
 
 test('the text read gives up at the timeout when the server sends headers and never ends the body', async () => {
+    await startHttpFixture();
     for (const route of ['headers-only-then-stall', 'partial-body-then-stall']) {
         const { error, ms } = await timed(smoke.fetchWithTimeout(`${baseUrl}/${route}`, {}, 300, 'text'));
         assert.ok(error, `${route}: the read must reject`);
@@ -149,6 +185,7 @@ test('the text read gives up at the timeout when the server sends headers and ne
 });
 
 test('a call that does not read the body returns at the headers and drops a body that never ends', async () => {
+    await startHttpFixture();
     for (const route of ['headers-only-then-stall', 'partial-body-then-stall']) {
         const { value, error, ms } = await timed(smoke.fetchWithTimeout(`${baseUrl}/${route}`, {}, 5000, 'none'));
         assert.equal(error, undefined, route);
@@ -158,6 +195,7 @@ test('a call that does not read the body returns at the headers and drops a body
 });
 
 test('a server that never sends headers is still cut off at the timeout', async () => {
+    await startHttpFixture();
     const { error, ms } = await timed(smoke.fetchWithTimeout(`${baseUrl}/no-headers`, {}, 300, 'json'));
     assert.ok(error);
     assert.equal(error.name, 'AbortError');
@@ -317,7 +355,11 @@ async function startFakeNextra({ port: listenPort = 0 } = {}) {
         }
         return closing;
     };
-    return { state, hooks, requests, close, baseUrl: `http://127.0.0.1:${fake.address().port}` };
+    return {
+        state, hooks, requests, close,
+        closeIdleConnections: () => fake.closeIdleConnections(),
+        baseUrl: `http://127.0.0.1:${fake.address().port}`,
+    };
 }
 
 async function closedPortUrl() {
@@ -1039,6 +1081,96 @@ const workerCommand = (dir) => `${dir}/node_modules/mediasoup/worker/out/Release
 const fetchFailed = (cause) => Object.assign(new TypeError('fetch failed'), { cause });
 const withCode = (message, code) => Object.assign(new Error(message), { code });
 
+// Deterministic shutdown checks need no TCP listener or real time delays. The real HTTP
+// tests below additionally exercise the server/transport boundary.
+function mockedShutdown(t, { reset = false } = {}) {
+    t.mock.timers.enable({ apis: ['Date', 'setTimeout'] });
+    t.mock.method(console, 'log', () => {});
+    const child = createFakeChild();
+    const state = {
+        records: [...launchedRecords(), { pid: WORKER_PID, ppid: SERVER_PID, command: workerCommand(CAXA_DIR) }],
+        portUp: true,
+        requested: false,
+    };
+    const run = smoke.createRunContext({
+        child, listProcesses: () => state.records, shutdownTimeoutMs: 1000, pollIntervalMs: 25,
+    });
+    run.ownedPids.add(SERVER_PID);
+    run.monitor.setPhase('post-recovery');
+    t.mock.method(globalThis, 'fetch', async (url, options) => {
+        if (url.endsWith('/api/metrics')) return Response.json({ process: { pid: SERVER_PID } });
+        if (url.endsWith('/api/test/shutdown')) {
+            assert.equal(options.method, 'POST');
+            assert.equal(run.monitor.phase, 'shutdown');
+            state.requested = true;
+            if (reset) throw fetchFailed(withCode('read ECONNRESET', 'ECONNRESET'));
+            return new Response(null, { status: 202 });
+        }
+        assert.ok(url.endsWith('/healthz'), url);
+        if (!state.portUp) throw fetchFailed(withCode('connect ECONNREFUSED', 'ECONNREFUSED'));
+        return new Response(null, { status: 200 });
+    });
+    // Let all async fetch/body/poll continuations run without advancing the mocked clock.
+    const advance = async (ms = 0) => {
+        t.mock.timers.tick(ms);
+        await new Promise((resolve) => setImmediate(resolve));
+    };
+    return { child, run, state, advance };
+}
+
+for (const reset of [false, true]) {
+    test(`shutdown waits for the launcher and then every owned descendant after ${reset ? 'a reset' : '202'} (no ports)`, async (t) => {
+        const { child, run, state, advance } = mockedShutdown(t, { reset });
+        let done = false;
+        const shutdown = smoke.checkGracefulShutdown(run).then(() => { done = true; });
+        await advance();
+        assert.equal(state.requested, true);
+
+        // The server stops well before its wrapper; a closed port is not a child exit.
+        state.portUp = false;
+        state.records = state.records.filter((record) => record.pid !== SERVER_PID);
+        await advance(400);
+        assert.equal(done, false);
+        assert.equal(run.monitor.record, null);
+
+        child.emit('exit', 0, null);
+        state.records = state.records.filter((record) => record.pid !== CHILD_PID);
+        await advance(25);
+        assert.equal(done, false, 'the worker still has to exit, even after a code-0 launcher exit');
+
+        state.records = [];
+        await advance(25);
+        await shutdown;
+        assert.equal(done, true);
+        assert.equal(run.monitor.record.phase, 'shutdown');
+    });
+}
+
+test('a reset with no exit fails at the shutdown deadline, before cleanup (no ports)', async (t) => {
+    const { run, advance } = mockedShutdown(t, { reset: true });
+    const outcome = smoke.checkGracefulShutdown(run).then(() => assert.fail('shutdown passed'), (error) => error);
+    await advance();
+    await advance(1000);
+    const error = await outcome;
+    assert.match(error.message, /reset.*no exit/);
+    assert.match(error.message, /launched executable did not exit/);
+    assert.match(error.message, /processes survived graceful shutdown: 4242, 5001, 5003/);
+    assert.match(error.message, /port did not refuse connections/);
+    assert.equal(run.monitor.phase, 'shutdown');
+});
+
+test('a worker that outlives a code-0 launcher exit fails at the shutdown deadline (no ports)', async (t) => {
+    const { child, run, state, advance } = mockedShutdown(t);
+    const outcome = smoke.checkGracefulShutdown(run).then(() => assert.fail('shutdown passed'), (error) => error);
+    await advance();
+    state.portUp = false;
+    state.records = state.records.filter((record) => record.pid === WORKER_PID);
+    child.emit('exit', 0, null);
+    await advance(25);
+    await advance(975);
+    assert.match((await outcome).message, /processes survived graceful shutdown: 5003/);
+});
+
 // A fake child that, like a ChildProcess, emits 'exit' once it was killed.
 function createKillableChild(pid = CHILD_PID, onKill = () => {}) {
     const child = createFakeChild(pid);
@@ -1156,6 +1288,7 @@ test('classifyShutdownProbeError counts only a refused or reset connection as do
     assert.equal(classify(new SyntaxError('Unexpected token')), 'unknown');
 
     // The same, from real requests: a closed port, and a listener that never answers.
+    await startHttpFixture();
     await assert.rejects(smoke.fetchWithTimeout(`${await closedPortUrl()}/healthz`, {}, 1000), (err) => classify(err) === 'down');
     await assert.rejects(smoke.fetchWithTimeout(`${baseUrl}/no-headers`, {}, 200), (err) => classify(err) === 'unknown');
 });
@@ -1226,6 +1359,26 @@ test('the requested exit of the launched executable passes the shutdown stage, i
     assert.ok(lines.some((line) => /exited \(code 0, no signal\) in phase 'shutdown'/.test(line)), lines.join('\n'));
     await settle();
     assert.deepEqual(unhandled, []);
+});
+
+test('shutdown reaches the server when idle HTTP connections close during synchronous process enumeration', async (t) => {
+    t.mock.method(console, 'log', () => {});
+    const { fake, child, run, state } = await runAtShutdown(t);
+    run.listProcesses = () => {
+        // Like the OS closing a keep-alive socket while spawnSync blocks the client: the
+        // client has no event-loop turn to see the close before it sends its next request.
+        fake.closeIdleConnections();
+        return state.records;
+    };
+    fake.hooks.onShutdown = () => setImmediate(async () => {
+        await fake.close();
+        state.records = [];
+        child.emit('exit', 0, null);
+    });
+
+    await smoke.checkGracefulShutdown(run);
+    assert.equal(fake.requests.filter((route) => route === 'POST /api/test/shutdown').length, 1);
+    assert.equal(run.monitor.record.phase, 'shutdown', 'cleanup was not needed to deliver the request');
 });
 
 test('after a handover in recovery the shutdown stage waits only for the adopted replacement, and says its exit code is not observable', async (t) => {
