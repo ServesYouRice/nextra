@@ -4,11 +4,60 @@ const fs = require('node:fs/promises');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
+const { once } = require('node:events');
 const { spawn } = require('node:child_process');
 const { io: createSocketClient } = require('socket.io-client');
 const { claimServerPorts } = require('./serverPorts');
 
 const projectRoot = path.resolve(__dirname, '..');
+
+async function cleanupChildDirectory(child, directory, shutdown = () => child.kill()) {
+    if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        const closed = once(child, 'close', { signal: AbortSignal.timeout(10_000) });
+        try {
+            await shutdown();
+        } catch {
+            child.kill();
+        }
+        try {
+            await closed;
+        } catch (err) {
+            child.kill();
+            throw err;
+        }
+    }
+    // Windows locks a running process's cwd. Its media worker inherits that cwd
+    // too, so allow a bounded retry while the worker finishes closing its pipes.
+    await fs.rm(directory, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+}
+
+test('child directory cleanup closes the process and its pipes before removing its cwd', { timeout: 15_000 }, async (t) => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'nextra-child-cwd-'));
+    const child = spawn(process.execPath, ['-e', 'console.log("ready"); setInterval(() => {}, 1000);'], {
+        cwd: directory,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const remove = fs.rm;
+    t.after(async () => {
+        if (child.exitCode === null && child.signalCode === null) {
+            const closed = once(child, 'close', { signal: AbortSignal.timeout(5_000) });
+            child.kill();
+            await closed;
+        }
+        await remove(directory, { recursive: true, force: true });
+    });
+    await once(child.stdout, 'data', { signal: AbortSignal.timeout(5_000) });
+    t.mock.method(fs, 'rm', async (...args) => {
+        // Enforce the Windows cwd lock on every platform, without opening ports.
+        assert.ok(child.exitCode !== null || child.signalCode !== null, 'cannot remove a live child cwd');
+        assert.equal(child.stdout.destroyed, true);
+        assert.equal(child.stderr.destroyed, true);
+        return remove(...args);
+    });
+    await cleanupChildDirectory(child, directory);
+    await assert.rejects(fs.stat(directory), { code: 'ENOENT' });
+});
 
 function waitForExit(child, timeoutMs = 10_000) {
     if (child.exitCode !== null) {
@@ -1117,11 +1166,16 @@ test('with LOG_FORMAT=json every start-up line is JSON and the banner names only
     await fs.writeFile(path.join(distDir, 'index.html'), '<!doctype html><div id="root"></div>');
     // An env file in the working directory, as a deployment may have: dotenv loads it.
     await fs.writeFile(path.join(workDir, '.env'), 'NEXTRA_JSON_LOG_TEST=1\n');
-    t.after(() => fs.rm(workDir, { recursive: true, force: true }));
+    let child;
+    // One hook: a failed directory removal must never prevent child cleanup.
+    t.after(() => cleanupChildDirectory(child, workDir, async () => {
+        const response = await requestFromServer(baseUrl, '/api/test/shutdown', 'POST');
+        assert.equal(response.status, 202);
+    }));
 
     // Both streams: a container's log is stdout and stderr together, and dotenv wrote its line to stderr.
     let output = '';
-    const child = spawn(process.execPath, [path.join(projectRoot, 'server.js')], {
+    child = spawn(process.execPath, [path.join(projectRoot, 'server.js')], {
         cwd: workDir,
         windowsHide: true,
         stdio: ['ignore', 'pipe', 'pipe'],
@@ -1135,13 +1189,6 @@ test('with LOG_FORMAT=json every start-up line is JSON and the banner names only
     });
     child.stdout.on('data', (chunk) => { output += chunk.toString(); });
     child.stderr.on('data', (chunk) => { output += chunk.toString(); });
-    t.after(async () => {
-        if (child.exitCode === null) {
-            child.kill();
-            await new Promise((resolve) => child.once('exit', resolve));
-        }
-    });
-
     await waitForReady(baseUrl, child, () => output);
     const deadline = Date.now() + 5_000;
     while (!output.includes('RTC:') && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 50));
