@@ -79,7 +79,12 @@ test('pull-request macOS CI mirrors the same packaged smoke path', () => {
     assert.match(workflow, /run: node scripts\/smoke-packaged\.js/);
 });
 
-// Hosted CI may only build and test on platforms the dev PC cannot run. The Linux checks run in the local gate.
+// Beside the two desktop workflows there is only the release build of the server image (releaseBuildWorkflow.test.js).
+test('no other hosted workflow exists', () => {
+    assert.deepEqual(fs.readdirSync(path.join(root, '.github/workflows')).sort(), ['ci.yml', 'release-build.yml', 'release.yml']);
+});
+
+// CI may only build and test on platforms the dev PC cannot run. The Linux checks run in the local gate.
 test('hosted CI runs only the Windows and macOS packaging jobs, and the local gate runs the Linux checks', () => {
     const workflow = read('.github/workflows/ci.yml');
     const jobs = [...workflow.slice(workflow.search(/^jobs:/m)).matchAll(/^ {2}([a-z0-9-]+):\r?$/gm)].map((match) => match[1]);

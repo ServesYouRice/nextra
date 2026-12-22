@@ -1,10 +1,11 @@
-// scripts/release-image.js - Local release of the server image (no hosted CI)
+// scripts/release-image.js - Release of the server image
 //
 // Verifies a clean commit, runs the full checks, builds the linux/amd64 image
 // tagged with that commit, then smoke-tests and scans that exact image. Without
 // `--push` it stops there (a dry run). With `--push` it publishes the image and
 // prints the registry's sha256 digest, which is what a deployment pins. It never
-// edits or pushes any other repository.
+// edits or pushes any other repository. A merge to main runs it on GitHub without
+// `--push` (.github/workflows/release-build.yml), where a separate job uploads.
 const { spawnSync } = require('child_process');
 const fs = require('fs');
 const http = require('http');
