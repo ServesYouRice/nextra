@@ -50,9 +50,11 @@ function violations(raw) {
     rule(section(text, 'concurrency').trim() === 'concurrency:\n  group: release-build-${{ github.ref }}-${{ github.sha }}\n  cancel-in-progress: false',
         'one run can cancel another');
     rule(!text.includes('continue-on-error'), 'a failure can be passed over');
-    rule([...text.matchAll(/secrets\.(\w+)/g)].every((match) => match[1] === 'GITHUB_TOKEN'), 'uses a stored secret');
+    rule(!/\bsecrets\b/.test(text), 'uses a stored secret');
     for (const [, action] of text.matchAll(/uses: (\S+)/g)) {
         rule(/@[0-9a-f]{40}$/.test(action), `${action} is not pinned to a commit`);
+        // The repository's settings allow no other: GitHub then refuses the whole workflow.
+        rule(action.startsWith('actions/'), `${action} is not GitHub's own action`);
     }
     for (const [name, job] of Object.entries(all)) {
         if (name !== 'not-main') rule(job.includes(MAIN_ONLY), `${name} runs outside main`);
@@ -112,7 +114,8 @@ for (const [from, to, problem] of [
     ['  contents: read\n\n', '  contents: write\n\n', 'more than reading'],
     ['in-progress: false', 'in-progress: true', 'one run can cancel another'],
     ['    timeout-minutes: 60', '    continue-on-error: true', 'passed over'],
-    ['secrets.GITHUB_TOKEN', 'secrets.REGISTRY', 'stored secret'],
+    ['{{ github.token }}', '{{ secrets.REGISTRY }}', 'stored secret'],
+    ['uses: actions/', 'uses: someone/', "GitHub's own action"],
     [/@[0-9a-f]{40} # v7\.0\.1/, '@v7', 'not pinned'],
     [MAIN_ONLY, '', 'runs outside main'],
     ['    timeout-minutes: 60', '    permissions: write-all', 'has a write permission'],
