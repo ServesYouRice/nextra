@@ -222,11 +222,12 @@ jobs:
             exit 1
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
-      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+      # The run's own token. No action of somebody else: this job can publish.
+      - name: Log in to the package registry
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: printf '%s' "$GH_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
       # checked-<commit> goes first and main-<time>-<commit>, the tag a server
       # follows, is made from its digest. So a run that stops half-way leaves
       # no build that lacks the mark, and running it again finishes the job.
