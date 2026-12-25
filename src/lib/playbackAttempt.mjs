@@ -119,8 +119,8 @@ export class PlaybackDeadlineError extends Error {
 /**
  * Runs a playback start under an overall deadline, so a start that waits on
  * something that never settles cannot hold the viewer in "Connecting..." for
- * good (handleWatch has its own 40 s timer; Try WebRTC and the recovery paths
- * do not).
+ * good (handleWatch has its own 40 s timer; Try WebRTC and the recovery paths,
+ * through recoverPlayback, do not).
  *
  * The attempt is begun here and handed to `start`, which must run as that
  * attempt: the deadline needs to know which attempt it may give up. If `start`
@@ -166,6 +166,56 @@ export function withDeadline(attemptRef, start, { ms = PLAYBACK_DEADLINE_MS, mes
             },
         );
     });
+}
+
+/**
+ * How much of a recovery's time WebRTC may take when the relay can follow it,
+ * so that the relay still has time to show a picture. A WebRTC start that fails
+ * does so well before this (its ICE wait is 8 s); only one that hangs reaches it.
+ */
+export const RECOVERY_WEBRTC_MS = 25000;
+
+/**
+ * Brings back the picture a viewer had, WebRTC first and then the relay, or the
+ * relay alone (without `startWebRtc`). The whole recovery has one deadline, that
+ * of a first start: it ends in a picture or in an error within `totalMs`,
+ * whichever starts it went through.
+ *
+ * A start that was superseded, or whose session ended (`isSessionCurrent`), is
+ * followed by no other and its error is passed on.
+ *
+ * @param {{ current: number }} attemptRef
+ * @param {object} options
+ * @param {((attempt: PlaybackAttempt) => Promise<unknown>) | null} options.startWebRtc
+ * @param {((attempt: PlaybackAttempt) => Promise<unknown>) | null} options.startRelay null where the room has no relay.
+ * @param {(err: any) => void} options.onWebRtcFailed Called before the relay start, to clean up after WebRTC.
+ * @param {() => boolean} options.isSessionCurrent
+ * @param {number} [options.totalMs]
+ * @param {number} [options.webRtcMs]
+ * @param {() => number} [options.now]
+ * @returns {Promise<void>}
+ */
+export async function recoverPlayback(attemptRef, {
+    startWebRtc,
+    startRelay,
+    onWebRtcFailed,
+    isSessionCurrent,
+    totalMs = PLAYBACK_DEADLINE_MS,
+    webRtcMs = RECOVERY_WEBRTC_MS,
+    now = () => performance.now(),
+}) {
+    const endsAt = now() + totalMs;
+    if (startWebRtc) {
+        try {
+            await withDeadline(attemptRef, startWebRtc, { ms: startRelay ? Math.min(webRtcMs, totalMs) : totalMs });
+            return;
+        } catch (err) {
+            if (!startRelay || isSupersededAttemptError(err) || !isSessionCurrent()) throw err;
+            onWebRtcFailed(err);
+        }
+    }
+    if (!startRelay) return;
+    await withDeadline(attemptRef, startRelay, { ms: Math.max(0, endsAt - now()) });
 }
 
 /**

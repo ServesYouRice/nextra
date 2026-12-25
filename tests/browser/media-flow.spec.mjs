@@ -711,6 +711,51 @@ test('a mobile Chrome viewer joins and receives decoded frames', async ({ browse
     await hostContext.close();
 });
 
+test('the viewer reads WebRTC as active only once the first picture is there', async ({ browser, request }) => {
+    const hostContext = await browser.newContext();
+    const viewerContext = await browser.newContext();
+    const hostPage = await hostContext.newPage();
+    const viewerPage = await viewerContext.newPage();
+
+    await installDeterministicDisplayCapture(hostPage);
+    // The capture delivers no frame until the test lets the frames through.
+    await hostPage.addInitScript(() => {
+        const captureCanvas = navigator.mediaDevices.getDisplayMedia;
+        navigator.mediaDevices.getDisplayMedia = async (...args) => {
+            const source = (await captureCanvas(...args)).getVideoTracks()[0];
+            const held = new MediaStreamTrackGenerator({ kind: 'video' });
+            window.__nextraReleaseFrames = () => {
+                void new MediaStreamTrackProcessor({ track: source }).readable.pipeTo(held.writable);
+            };
+            return new MediaStream([held]);
+        };
+    });
+    await hostPage.goto('/#host');
+    await hostPage.getByRole('button', { name: 'Start Sharing' }).click();
+    await expect(hostPage.getByText(/Streaming \(/)).toBeVisible();
+    const code = await readRoomCode(hostPage);
+
+    await viewerPage.goto(`/#watch/${code}`);
+    await viewerPage.getByRole('button', { name: 'Join Room' }).click();
+    await expect(viewerPage.getByText('Connected. Waiting for the first picture.')).toBeAttached();
+    await expect(viewerPage.getByText(/WebRTC mode active/)).toHaveCount(0);
+    await expect(viewerPage.getByText('LIVE', { exact: true })).toHaveCount(0);
+
+    await hostPage.evaluate(() => window.__nextraReleaseFrames());
+    await expect(viewerPage.getByText(/WebRTC mode active/)).toBeAttached();
+    await expect(viewerPage.getByText('LIVE', { exact: true })).toBeVisible();
+    expect(await viewerPage.locator('video').evaluate((video) => video.videoWidth)).toBeGreaterThan(0);
+
+    await viewerPage.getByRole('button', { name: 'Leave Room' }).click();
+    await hostPage.getByRole('button', { name: 'Stop Sharing' }).click();
+    await confirmStopIfPrompted(hostPage);
+    await expect.poll(async () => (await request.get('/api/metrics')).json())
+        .toMatchObject({ rooms: { active: 0 } });
+
+    await viewerContext.close();
+    await hostContext.close();
+});
+
 test('Join Room starts the picture without a second press', async ({ browser, request }) => {
     const hostContext = await browser.newContext();
     const viewerContext = await browser.newContext();

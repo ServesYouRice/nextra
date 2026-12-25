@@ -52,6 +52,15 @@ test('relay playback and a playing fallback read Backup connection', async () =>
     );
 });
 
+test('a WebRTC connection whose first picture has not come yet is still connecting, whatever its quality', async () => {
+    const { describeViewerStatus } = await loadStatus();
+    assert.deepEqual(
+        describeViewerStatus({ ...webRtc, quality: 'excellent', pictureShown: false }),
+        { label: 'Connecting', tone: 'info' },
+    );
+    assert.deepEqual(describeViewerStatus({ ...webRtc, quality: 'excellent', pictureShown: true }), { label: 'Good connection', tone: 'ok' });
+});
+
 test('WebRTC playback reads the measured connection quality', async () => {
     const { describeViewerStatus } = await loadStatus();
     const cases = [
