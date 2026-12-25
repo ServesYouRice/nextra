@@ -316,7 +316,7 @@ Open `http://127.0.0.1:3000/#status` on the host machine to see active rooms, We
 
 The JSON metrics and readiness responses also report `fallbackRelay.nvencProbe`. The probe is warmed in the background during startup; `probing` does not make the service unready because the relay can use libx264 when NVENC is unavailable. For capacity tests, record `/api/metrics` repeatedly and correlate room/viewer topology with `process.cpuUsageMicroseconds`, `process.eventLoopDelayMs`, `mediaWorker.resourceUsage`, memory, relay throughput, and signaling acknowledgement latency measured by the load client. CPU counters are cumulative, so calculate the change between samples over the sample interval.
 
-Sensitive JSON metrics at `/api/metrics` use the operator boundary: loopback and explicitly trusted LAN clients are allowed, while other clients must send `X-Nextra-Operator-Token` or be signed in with the host password (see [Hosting from another computer](#hosting-from-another-computer)). The Prometheus/OpenMetrics endpoint at `/metrics` keeps its separate `METRICS_TOKEN` bearer capability.
+Sensitive JSON metrics at `/api/metrics` use the operator boundary: loopback and explicitly trusted LAN clients are allowed, while other clients must send `X-Nextra-Operator-Token` or be signed in with the host password (see [Hosting from another computer](#hosting-from-another-computer)). The Prometheus/OpenMetrics endpoint at `/metrics` keeps its separate `METRICS_TOKEN` bearer capability. To keep a metrics collector off the app's port, set `METRICS_PORT`: `/metrics` is then served on that port alone, and a firewall or network rule can let the collector reach only it.
 
 ---
 
@@ -437,6 +437,7 @@ Notes:
 | `ALLOW_INSECURE_TRUSTED_LAN_RELAY` | `false` | Permit plaintext Socket.IO relay bytes only on `TRUSTED_LAN_CIDRS`; WebRTC DTLS does not protect relay payloads |
 | `METRICS_TOKEN` | - | Bearer capability for `/metrics` when OpenMetrics is enabled |
 | `ENABLE_OPENMETRICS` | `false` | Enable token-gated Prometheus/OpenMetrics output at `/metrics`; requires `METRICS_TOKEN` |
+| `METRICS_PORT` | - | Port of an internal listener, on every interface, that answers `GET /metrics` with `Authorization: Bearer <METRICS_TOKEN>` and nothing else; the main port then no longer serves `/metrics`. Off unless set. Needs `ENABLE_OPENMETRICS=true` and a `METRICS_TOKEN` of at least 32 high-entropy characters |
 | `LOG_LEVEL` | `info` | Minimum server log level: `debug`, `info`, `warn`, or `error` |
 | `LOG_FORMAT` | text | Set to `json` for structured JSON logs with HTTP request correlation fields |
 | `MEDIA_DEBUG_LOGS` | `false` | Verbose media-pipeline logging; keep off during normal streams |

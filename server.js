@@ -63,7 +63,8 @@ const {
     setMediaLifecycle: setWhipMediaLifecycle,
 } = require('./lib/whipRoutes');
 const { createWhepRouter } = require('./lib/whepRoutes');
-const { PEERS_BIND_HOST, createPeersServer, listMediaPeers } = require('./lib/mediaPeers');
+const { INTERNAL_BIND_HOST, createInternalListener } = require('./lib/internalListener');
+const { createPeersServer, listMediaPeers } = require('./lib/mediaPeers');
 const { sessionRegistry } = require('./lib/sessionRegistry');
 const { warmNvencProbe, getNvencProbeStatus } = require('./lib/ffmpegRelay');
 const { findAvailablePort } = require('./lib/portResolver');
@@ -117,6 +118,8 @@ let whipHttpError = '';
 let whipHttpServer = null;
 // The internal listener a firewall agent polls (PEERS_PORT), while it runs.
 let peersServer = null;
+// The internal listener a metrics collector reads (METRICS_PORT), while it runs.
+let metricsServer = null;
 // What server.address() reported once each listener was up. URLs for clients on
 // this machine follow it, because 'localhost' may have bound ::1 or 127.0.0.1.
 let boundAppAddress = null;
@@ -1076,7 +1079,37 @@ app.get('/api/metrics', async (req, res) => {
     if (req.query.resetEventLoopDelay === 'true') eventLoopDelay.reset();
 });
 
+const OPENMETRICS_CONTENT_TYPE = 'application/openmetrics-text; version=1.0.0; charset=utf-8';
+
+function renderCurrentOpenMetrics() {
+    const rooms = getAllRoomStats();
+    const processMetrics = {
+        uptimeSec: Math.floor(process.uptime()),
+        memory: process.memoryUsage(),
+        eventLoopDelayMs: {
+            p95: eventLoopDelay.percentile(95) / 1e6,
+        },
+    };
+    return renderOpenMetrics({
+        processMetrics,
+        rooms: {
+            active: rooms.length,
+            totalViewers: rooms.reduce((sum, room) => sum + room.viewerCount, 0),
+            totalRelayViewers: rooms.reduce((sum, room) => sum + room.relayViewerCount, 0),
+            totalWhepViewers: rooms.reduce((sum, room) => sum + (room.whepViewerCount || 0), 0),
+            totalMediasoupConsumers: rooms.reduce((sum, room) => sum + room.mediasoupConsumerCount, 0),
+        },
+        sockets: getSocketRuntimeMetrics(),
+    });
+}
+
 app.get('/metrics', (req, res) => {
+    // With METRICS_PORT set the metrics are served there and nowhere else, so a network rule can keep their
+    // collector off this port.
+    if (config.METRICS_PORT !== null) {
+        res.status(404).type('text/plain').send('Not found.\n');
+        return;
+    }
     if (!config.ENABLE_OPENMETRICS) {
         res.status(404).type('text/plain').send('OpenMetrics exporter is disabled.\n');
         return;
@@ -1090,27 +1123,7 @@ app.get('/metrics', (req, res) => {
         return;
     }
 
-    const rooms = getAllRoomStats();
-    const processMetrics = {
-        uptimeSec: Math.floor(process.uptime()),
-        memory: process.memoryUsage(),
-        eventLoopDelayMs: {
-            p95: eventLoopDelay.percentile(95) / 1e6,
-        },
-    };
-    res.set('Cache-Control', 'no-store');
-    res.type('application/openmetrics-text; version=1.0.0; charset=utf-8');
-    res.send(renderOpenMetrics({
-        processMetrics,
-        rooms: {
-            active: rooms.length,
-            totalViewers: rooms.reduce((sum, room) => sum + room.viewerCount, 0),
-            totalRelayViewers: rooms.reduce((sum, room) => sum + room.relayViewerCount, 0),
-            totalWhepViewers: rooms.reduce((sum, room) => sum + (room.whepViewerCount || 0), 0),
-            totalMediasoupConsumers: rooms.reduce((sum, room) => sum + room.mediasoupConsumerCount, 0),
-        },
-        sockets: getSocketRuntimeMetrics(),
-    }));
+    res.set('Cache-Control', 'no-store').type(OPENMETRICS_CONTENT_TYPE).send(renderCurrentOpenMetrics());
 });
 
 app.get('/api/package-info', (req, res) => {
@@ -1390,6 +1403,11 @@ function cleanupGlobalResources() {
         peersServer = null;
     }
 
+    if (metricsServer) {
+        try { metricsServer.close(); } catch { }
+        metricsServer = null;
+    }
+
     if (worker) {
         try { worker.close(); } catch { }
         worker = null;
@@ -1514,7 +1532,7 @@ async function startPeersServer(io) {
         }),
     });
     try {
-        await listenServer(server, config.PEERS_PORT, PEERS_BIND_HOST);
+        await listenServer(server, config.PEERS_PORT, INTERNAL_BIND_HOST);
     } catch (err) {
         throw new Error(`The peers listener could not use PEERS_PORT ${config.PEERS_PORT}: ${err.message}`, { cause: err });
     }
@@ -1522,7 +1540,28 @@ async function startPeersServer(io) {
         console.error(`[Peers] Listener error: ${err.message}`);
     });
     peersServer = server;
-    console.log(`[Startup] Peers listener on ${PEERS_BIND_HOST}:${config.PEERS_PORT} (GET /peers with PEERS_TOKEN)`);
+    console.log(`[Startup] Peers listener on ${INTERNAL_BIND_HOST}:${config.PEERS_PORT} (GET /peers with PEERS_TOKEN)`);
+}
+
+// The listener a metrics collector reads when METRICS_PORT is set: /metrics and nothing else, so the collector needs no
+// way to the app's port. A port it cannot bind stops the start, as for the peers listener: the setting asked for it.
+async function startMetricsServer() {
+    const server = createInternalListener({
+        path: '/metrics',
+        token: config.METRICS_TOKEN,
+        answer: () => ({ contentType: OPENMETRICS_CONTENT_TYPE, body: renderCurrentOpenMetrics() }),
+        onError: (err) => console.error(`[Metrics] Could not render the metrics: ${err?.message || err}`),
+    });
+    try {
+        await listenServer(server, config.METRICS_PORT, INTERNAL_BIND_HOST);
+    } catch (err) {
+        throw new Error(`The metrics listener could not use METRICS_PORT ${config.METRICS_PORT}: ${err.message}`, { cause: err });
+    }
+    server.on('error', (err) => {
+        console.error(`[Metrics] Listener error: ${err.message}`);
+    });
+    metricsServer = server;
+    console.log(`[Startup] Metrics listener on ${INTERNAL_BIND_HOST}:${config.METRICS_PORT} (GET /metrics with METRICS_TOKEN)`);
 }
 
 (async () => {
@@ -1788,6 +1827,7 @@ async function startPeersServer(io) {
     });
     startJoinCleanup();
     if (config.PEERS_PORT !== null) await startPeersServer(io);
+    if (config.METRICS_PORT !== null) await startMetricsServer();
 
     appServer.on('error', (err) => {
         handleAppServerError(err).catch((handlerError) => {
