@@ -49,6 +49,8 @@ async function startServer() {
             NEXTRA_SMOKE_TEST: '1',
             NEXTRA_TEST_DIST_DIR: distDir,
             LOG_LEVEL: 'info',
+            // This file starts more rooms in a minute than one host may.
+            CREATE_ROOM_RATE_LIMIT_MAX: '100',
         },
     });
     serverOutput = '';
@@ -97,9 +99,9 @@ test.afterAll(async () => {
 // answers them, and 'hold' answers them but keeps the stream-service write
 // pending until release() so a test can act while a configure is in flight
 // (once per connection: after release() it answers like 'up'). 'mute' lets a
-// connection in and then answers no request. OBS has one
-// stream output: `streaming` and `server` are its state, and `log` lists every
-// request OBS carried out, across connections, in the order it did.
+// connection in and then answers no request. OBS has one stream output:
+// `streaming` and `server` are its state, and `log` lists every request OBS
+// carried out, across connections, in the order it did.
 async function installObsStub(page) {
     const obs = {
         mode: 'down',
