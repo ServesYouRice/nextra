@@ -96,7 +96,8 @@ test.afterAll(async () => {
 // what the next connections meet: 'down' refuses them like a closed OBS, 'up'
 // answers them, and 'hold' answers them but keeps the stream-service write
 // pending until release() so a test can act while a configure is in flight
-// (once per connection: after release() it answers like 'up'). OBS has one
+// (once per connection: after release() it answers like 'up'). 'mute' lets a
+// connection in and then answers no request. OBS has one
 // stream output: `streaming` and `server` are its state, and `log` lists every
 // request OBS carried out, across connections, in the order it did.
 async function installObsStub(page) {
@@ -153,6 +154,7 @@ async function installObsStub(page) {
                     },
                 }));
             };
+            if (connection.mode === 'mute') return;
             if (connection.mode === 'hold' && requestType === 'SetStreamServiceSettings') {
                 obs.held.push(() => {
                     connection.mode = 'up';
@@ -385,6 +387,45 @@ test('Leave and Stop during OBS setup stops OBS once it ends, and a host view op
 
     obs.release();
     await expectOnlyNewSessionStreams(page, obs, { firstConfigure: first.configure, secondWhipUrl });
+});
+
+test('a page the browser brings back during OBS setup offers Retry, and the retry sets OBS up for the same room', async ({ page }) => {
+    const obs = await installObsStub(page);
+    await page.goto(`${server.baseUrl}/#host`);
+    await page.locator('#obsMode').check();
+    await page.locator('#hostMoreOptions').evaluate((el) => { el.open = true; });
+    // The room is kept when the page goes away, so the page comes back to it.
+    await page.locator('#reloadRecoveryEnabled').check();
+    const { whipUrl } = await startHeldObsConfigure(page, obs);
+
+    // What the back/forward cache does to a page: it is hidden and shown again as it was.
+    await page.evaluate(() => {
+        window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
+        window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }));
+    });
+    obs.release();
+    const retry = page.getByRole('button', { name: 'Retry Auto-Configure OBS' });
+    await expect(retry).toBeVisible();
+    await expect(page.locator('.obs-status-line.is-warn')).toContainText('The page was left while OBS was being set up');
+
+    await retry.click();
+    await expect(page.locator('.obs-status-line.is-ok')).toContainText('OBS configured', { timeout: 30_000 });
+    expect(obs.server, 'OBS stream target').toBe(whipUrl);
+    // The retry has a control channel again, and Stop Sharing stops OBS with it.
+    await expect.poll(() => obs.live.length, { message: 'open OBS connections' }).toBe(1);
+    await page.getByRole('button', { name: 'Stop Sharing' }).click();
+    await expect.poll(() => obs.streaming, { message: 'OBS streaming after Stop Sharing' }).toBe(false);
+});
+
+test('a stop OBS takes but never confirms is reported to the host', async ({ page }) => {
+    const obs = await installObsStub(page);
+    await startObsSharing(page, server.baseUrl);
+    obs.mode = 'mute';
+    await page.getByRole('button', { name: 'Stop Sharing' }).click();
+    // Two requests, 5 s each.
+    await expect(page.getByRole('alert').filter({ hasText: 'OBS did not confirm that it stopped streaming' }))
+        .toBeVisible({ timeout: 20_000 });
+    expect(obs.connections.at(-1).messages).toEqual(['StopStream', 'StopStream']);
 });
 
 // The steps in the preview, in order, with the text of each row.

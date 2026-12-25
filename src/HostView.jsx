@@ -713,6 +713,7 @@ export default function HostView() {
     }
     const obsPasswordRef = useRef('');
     const obsControlChannelRef = useRef(null);
+    const obsAutoStatusRef = useRef('');
     const startButtonRef = useRef(null);
     // One per socket, so a start left pending by an unmounted host view still
     // orders its room request and compensation before the next view's start.
@@ -817,6 +818,14 @@ export default function HostView() {
         persistObsPassword(obsPassword);
     }, [obsPassword]);
 
+    // The stop on a connection of its own. When OBS is there but does not
+    // confirm it, the host is told, unless they are sharing again by then.
+    const stopObsOnFreshConnection = useCallback(async (password) => {
+        const result = await stopObsStream({ password });
+        if (result.unconfirmed && startGuardRef.current.activeOperation === null) setError(result.message);
+        return result;
+    }, []);
+
     // Every teardown path routes through here so OBS is never left streaming at
     // a room that is gone. `token` names the session being torn down (its start
     // operation, or null for a reclaimed room that has none). The stop runs in
@@ -852,9 +861,9 @@ export default function HostView() {
             isCurrent: (session) => guard.isCurrent(session),
             // A channel that opened and later lost OBS answers false; the
             // stop then goes out on a fresh connection.
-            stop: () => stopObsThroughChannel(channel, () => stopObsStream({ password })),
+            stop: () => stopObsThroughChannel(channel, () => stopObsOnFreshConnection(password)),
         }).finally(() => channel?.close());
-    }, []);
+    }, [stopObsOnFreshConnection]);
 
     // Start Sharing and Retry Auto-Configure configure OBS through here: in the
     // page's OBS queue, after anything sent to OBS before, for the session
@@ -877,10 +886,10 @@ export default function HostView() {
             }),
             shouldCompensate: (result) => guard.staleReason(token) !== RELOAD_PRESERVE
                 && (options.autoStart === true || result?.success === true),
-            stop: () => stopObsStream({ password: options.password }),
+            stop: () => stopObsOnFreshConnection(options.password),
             onStart: () => setObsAutoMessage(OBS_CONNECTING_MESSAGE),
         });
-    }, []);
+    }, [stopObsOnFreshConnection]);
 
     // The one place a control channel is opened, by the start and by Retry
     // Auto-Configure. An operation that is no longer current opens none and
@@ -912,10 +921,11 @@ export default function HostView() {
         reloadRecoveryEnabledRef.current = reloadRecoveryEnabled;
         ingestModeRef.current = ingestMode;
         isSharingRef.current = isSharing;
+        obsAutoStatusRef.current = obsAutoStatus;
         if (isSharing && reloadRecoveryEnabled && roomCode && hostToken) {
             persistHostRecoverySession({ code: roomCode, hostToken, ingestMode });
         }
-    }, [roomCode, hostToken, ingestMode, isSharing, reloadRecoveryEnabled]);
+    }, [roomCode, hostToken, ingestMode, isSharing, reloadRecoveryEnabled, obsAutoStatus]);
 
     useEffect(() => {
         if (!saveByokTurnForSession) {
@@ -1312,6 +1322,15 @@ export default function HostView() {
         return token;
     }, []);
 
+    // An operation for a session that has its room already: no room request
+    // follows, so a later start has none to wait for.
+    const beginSessionOperation = useCallback(() => {
+        const guard = startGuardRef.current;
+        const op = guard.begin();
+        guard.settleRoom(op);
+        return op;
+    }, []);
+
     const terminateHostSession = useCallback((reason, { ingestMode: storedIngestMode } = {}) => {
         const token = endStartOperation('terminate');
         // Covers a graceful server shutdown: the room-ended broadcast is the
@@ -1388,7 +1407,17 @@ export default function HostView() {
             // handler must not destroy a room reload recovery will reclaim.
             pageHidingRef.current = true;
         };
-        const onPageShow = () => { pageHidingRef.current = false; };
+        const onPageShow = () => {
+            pageHidingRef.current = false;
+            // The browser can bring this page back as it was (its back/forward
+            // cache). The pagehide that kept the room ended the start operation,
+            // so an OBS setup that was running then reports to nobody and would
+            // show as running for good. Offer Retry instead.
+            if (obsAutoStatusRef.current === 'configuring' && startGuard.activeOperation === null) {
+                setObsAutoStatus('error');
+                setObsAutoMessage('The page was left while OBS was being set up. Retry the OBS setup.');
+            }
+        };
         window.addEventListener('beforeunload', confirmUnload);
         window.addEventListener('pagehide', closeHostSession);
         window.addEventListener('pageshow', onPageShow);
@@ -2631,7 +2660,11 @@ export default function HostView() {
                                                 // or the page going away end it while the retry
                                                 // runs, and its result then belongs to no session
                                                 // (the queued configure stops OBS for it).
-                                                const retryOp = startGuardRef.current.activeOperation;
+                                                // A page the browser brought back has a room
+                                                // and no operation; the retry begins one, so
+                                                // that its result belongs to this session.
+                                                const retryOp = startGuardRef.current.activeOperation
+                                                    ?? beginSessionOperation();
                                                 runObsConfigure(retryOp, retryOpts).then(({ stale, result }) => {
                                                     if (stale || !startGuardRef.current.isCurrent(retryOp)) return;
                                                     setObsAutoStatus(result.success ? 'success' : 'error');
