@@ -739,9 +739,11 @@ input.select-input {
 }
 
 /* The small variant in the host settings panel: a quiet segmented control that
-   fills its row. */
+   fills its row. The cells are equal while every label fits; with a large font
+   the last ones go to a second line, so that no label is cut off. */
 .mode-toggle-small {
   display: flex;
+  flex-wrap: wrap;
   width: 100%;
   min-height: var(--panel-control-height, 2rem);
   box-sizing: border-box;
@@ -752,7 +754,8 @@ input.select-input {
 
 .mode-toggle-small button {
   flex: 1 1 0;
-  min-width: 0;
+  min-width: max-content;
+  white-space: nowrap;
   padding: 0 0.375rem;
   color: var(--text-3);
   font-size: var(--fs-small);
@@ -1878,16 +1881,19 @@ input.select-input {
 }
 
 /* The groups fill the panel and size their cells to the panel, not to the
-   6.4rem of the page's other toggles, so three cells fit at 320px. */
+   6.4rem of the page's other toggles, so three cells fit at 320px. With a large
+   font the last ones go to a second line. */
 .quality-menu .mode-toggle {
   display: flex;
+  flex-wrap: wrap;
   width: 100%;
   box-shadow: none;
 }
 
 .quality-menu .mode-toggle button {
   flex: 1 1 0;
-  min-width: 0;
+  min-width: max-content;
+  white-space: nowrap;
   min-height: 2.25rem;
   padding: 0.4rem 0.5rem;
   font-size: var(--fs-small);
