@@ -1,5 +1,14 @@
-export function shouldPreferRelayPlayback({ isTunnelOrigin = false, hasTurnServer = false, relayAllowed = true } = {}) {
-    return relayAllowed && isTunnelOrigin && !hasTurnServer;
+// Whether direct video is not expected to reach this viewer. The server knows
+// best (`videoPorts`: 'open', 'closed' or 'unknown', see lib/videoPorts.js).
+// Where it cannot tell, a tunnel's address in the address bar decides: a tunnel
+// carries no video ports.
+export function isDirectVideoUnlikely({ videoPorts = 'unknown', isTunnelOrigin = false } = {}) {
+    if (videoPorts === 'open') return false;
+    return videoPorts === 'closed' || isTunnelOrigin;
+}
+
+export function shouldPreferRelayPlayback({ directVideoUnlikely = false, hasTurnServer = false, relayAllowed = true } = {}) {
+    return relayAllowed && directVideoUnlikely && !hasTurnServer;
 }
 
 export function hasWebRtcReceiveCodec(rtpCapabilities, mimeType) {

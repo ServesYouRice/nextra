@@ -5,6 +5,7 @@ import { createFmp4RelayPlayer } from './lib/fmp4RelayPlayer';
 import {
     hasWebRtcReceiveCodec,
     isAv1PlaybackUnsupported,
+    isDirectVideoUnlikely,
     shouldPreferRelayPlayback,
     RELAY_PLAYBACK_UNSUPPORTED_MESSAGE,
     canPlayRelayFormat,
@@ -169,6 +170,8 @@ export default function WatchView({ initialCode = '' }) {
     const [playbackMode, setPlaybackMode] = useState('');
     const [hasTurnServer, setHasTurnServer] = useState(false);
     const [roomHasTurnServer, setRoomHasTurnServer] = useState(false);
+    // What the server says about its video ports for this viewer.
+    const [videoPorts, setVideoPorts] = useState('unknown');
     const [ingestMode, setIngestMode] = useState('browser');
     const [relayAllowed, setRelayAllowed] = useState(true);
     const [obsVideoCodec, setObsVideoCodec] = useState(null);
@@ -479,8 +482,9 @@ export default function WatchView({ initialCode = '' }) {
     const isTunnelOrigin = /\.trycloudflare\.com$/i.test(window.location.hostname)
         || /\.cloudflare/i.test(window.location.hostname);
     const effectiveTurnAvailability = roomHasTurnServer || hasTurnServer;
+    const directVideoUnlikely = isDirectVideoUnlikely({ videoPorts, isTunnelOrigin });
     const preferRelayFirst = shouldPreferRelayPlayback({
-        isTunnelOrigin,
+        directVideoUnlikely,
         hasTurnServer: effectiveTurnAvailability,
         relayAllowed,
     });
@@ -490,6 +494,7 @@ export default function WatchView({ initialCode = '' }) {
             if (typeof data.hasTurnServer === 'boolean') {
                 setHasTurnServer(data.hasTurnServer);
             }
+            if (typeof data.videoPorts === 'string') setVideoPorts(data.videoPorts);
         };
 
         socket.on('server-config', onServerConfig);
@@ -596,17 +601,17 @@ export default function WatchView({ initialCode = '' }) {
             }
 
             // Wait for the ICE/DTLS connection to actually establish, with a timeout.
-            // Tunnel viewers get a very short timeout (2s) — mediasoup WebRTC cannot
-            // work through a Cloudflare tunnel (no UDP), so fail fast and fall back
+            // Viewers who cannot reach the video ports get a very short timeout (2s):
+            // a Cloudflare tunnel, for one, carries no UDP. Fail fast and fall back
             // to relay playback instead of wasting time on unreachable candidates.
-            const shouldFailFastForTunnel = isTunnelOrigin && !turnAvailable && !forceProbe;
-            const iceTimeoutMs = shouldFailFastForTunnel ? 2000 : 8000;
+            const shouldFailFast = directVideoUnlikely && !turnAvailable && !forceProbe;
+            const iceTimeoutMs = shouldFailFast ? 2000 : 8000;
             await waitForTransportConnected(recvTransport, {
                 timeoutMs: iceTimeoutMs,
-                timeoutMessage: shouldFailFastForTunnel
+                timeoutMessage: shouldFailFast
                     ? canUseRelay
-                        ? 'WebRTC cannot work through a Cloudflare tunnel (UDP is blocked). A TURN server is required, or use Relay mode instead.'
-                        : 'WebRTC cannot work through a Cloudflare tunnel (UDP is blocked). A TURN server is required for this room.'
+                        ? 'WebRTC cannot reach the server from here (a tunnel, or its video ports are closed). A TURN server is required, or use Relay mode instead.'
+                        : 'WebRTC cannot reach the server from here (a tunnel, or its video ports are closed). A TURN server is required for this room.'
                     : 'WebRTC connection timed out (ICE could not connect). Try refreshing or check firewall settings.',
                 onStateChange: (state) => console.log(`[Nextra] ICE connection state: ${state}`),
             });
@@ -622,7 +627,7 @@ export default function WatchView({ initialCode = '' }) {
             // was superseded; the refs belong to whoever superseded it.
             throw attempt.settleFailure(err);
         }
-    }, [socket, consumeProducer, isTunnelOrigin, effectiveTurnAvailability, relayAllowed]);
+    }, [socket, consumeProducer, directVideoUnlikely, effectiveTurnAvailability, relayAllowed]);
 
     // Every await below is followed by an attempt check before the next shared
     // write. The attempt owns its relay claim from the emit of
@@ -909,7 +914,7 @@ export default function WatchView({ initialCode = '' }) {
             // need the live event to synchronise the queue.
             const needsLiveInit = !initResultData?.init?.mimeType
                 || !Number.isSafeInteger(initResultData?.init?.generation)
-                || (isTunnelOrigin && relayStart.relayViewerCount === 1);
+                || ((isTunnelOrigin || directVideoUnlikely) && relayStart.relayViewerCount === 1);
 
             if (needsLiveInit) {
                 const liveInit = liveInitPayload || await untilCleanedUp(new Promise((resolve, reject) => {
@@ -1017,7 +1022,7 @@ export default function WatchView({ initialCode = '' }) {
             }
             throw attempt.settleFailure(err);
         }
-    }, [socket, playVideoElement, isTunnelOrigin, subscriptionLedger, cleanupPlayback]);
+    }, [socket, playVideoElement, isTunnelOrigin, directVideoUnlikely, subscriptionLedger, cleanupPlayback]);
 
     useEffect(() => {
         if (!joined) return undefined;
@@ -1518,7 +1523,7 @@ export default function WatchView({ initialCode = '' }) {
 
         if (preferRelayFirst) {
             try {
-                console.log('[Nextra] Starting relay playback first for public tunnel viewer.');
+                console.log('[Nextra] Starting relay playback first: direct video is not expected to reach this viewer.');
                 await startRelayPlayback();
                 if (watchTimedOut) return;
                 console.log('[Nextra] Relay playback connected.');

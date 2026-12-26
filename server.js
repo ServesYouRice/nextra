@@ -37,6 +37,7 @@ const {
     emitHostMetrics,
 } = require('./lib/socket');
 const { createRelayCapacityProbe } = require('./lib/relayCapacityProbe');
+const { describeVideoPorts } = require('./lib/videoPorts');
 const { listObsVideoEncoders, restoreStreamEncoderSettings, writeStreamEncoderSettings } = require('./lib/obsProfile');
 const { startRoomCleanup, stopRoomCleanup, getAllRoomStats } = require('./lib/rooms');
 const { getOrCreateCert } = require('./lib/https');
@@ -511,6 +512,20 @@ function shouldExposeLanUrl(req) {
     return isLocalClientIp(getRequestClientIp(req));
 }
 
+// Set when PUBLIC_IP was looked up and not set by the operator.
+let publicIpDetected = false;
+
+function getVideoPortsForSocket(socket) {
+    return describeVideoPorts({
+        rtcListenIp: config.RTC_LISTEN_IP,
+        publicIp: config.PUBLIC_IP,
+        publicIpDetected,
+        lanIp: config.LAN_IP,
+        clientIp: getSocketHandshakeIp(socket),
+        onThisMachine: getSocketClientClassification(socket).kind === 'loopback',
+    });
+}
+
 function getHasTurnServer() {
     return config.iceServersIncludeTurn(config.getIceServers());
 }
@@ -808,6 +823,8 @@ function buildSocketConfigPayload(socket) {
         lanUrl: shouldExposeLanForSocket(socket) ? getLocalBaseUrl() : '',
         hasTurnServer: getHasTurnServer(),
         remoteMediaControlEnabled: config.ALLOW_REMOTE_MEDIA_CONTROL,
+        // Whether this client can reach the video ports; the viewer page chooses its first mode by it.
+        videoPorts: getVideoPortsForSocket(socket),
         publicAv1Supported: config.RTC_LISTEN_IP !== '127.0.0.1' && !!config.PUBLIC_IP,
         cloudflareTurnAutofillAvailable: isOperatorSocketAuthorized(socket)
             && config.hasCloudflareTurnCredentialSource(),
@@ -1360,6 +1377,7 @@ async function detectPublicIpIfEnabled() {
         const detected = (await response.text()).trim();
         if (detected) {
             config.PUBLIC_IP = detected;
+            publicIpDetected = true;
         }
     } catch {
         console.warn('Could not auto-detect public IP (ipify request failed).');

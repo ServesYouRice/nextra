@@ -342,12 +342,17 @@ test('real server composition enforces HTTP and Socket.IO operational contracts'
     });
     assert.equal(serverConfig.whipHttpStatus, 'disabled');
     assert.equal(serverConfig.shareBaseUrl, '');
+    // The media listener of this server is on the loopback, and so is this client.
+    assert.equal(serverConfig.videoPorts, 'open');
     assert.equal(Object.hasOwn(serverConfig, 'metricsToken'), false);
     assert.equal(Object.hasOwn(serverConfig, 'operatorToken'), false);
     assert.equal(Object.hasOwn(serverConfig, 'iceServers'), false);
     await assert.rejects(connectSocket(baseUrl, 'https://untrusted.example'));
 
     remoteHost = await connectSocket(baseUrl, baseUrl, { 'x-forwarded-for': '203.0.113.50' });
+    const remoteConfig = once(remoteHost, 'server-config', { signal: AbortSignal.timeout(5_000) });
+    remoteHost.emit('request-server-config');
+    assert.equal((await remoteConfig)[0].videoPorts, 'closed');
     const remoteDenied = await socketRequest(remoteHost, 'create-room', { ingestMode: 'browser' });
     assert.equal(remoteDenied.success, false);
     assert.match(remoteDenied.error, /Operator authorization/);
