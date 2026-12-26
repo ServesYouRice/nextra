@@ -34,6 +34,15 @@ const READY_STATE_CURRENT_DATA = 2;
 const INIT_RETRY_INTERVAL_MS = 2000;
 const INIT_WAIT_TIMEOUT_MS = 15000;
 const MAX_INIT_TIMEOUT_RETRIES = 3;
+// Live-sync ticks in a row with the playhead moving before a rebuilt player
+// counts as working. A kick at a stuck decoder moves the playhead for one tick.
+const PLAYING_TICKS_AFTER_REBUILD = 4;
+// While the viewer pauses, media keeps arriving. This much is kept after the
+// paused picture and before the live end; what is in between is thrown away, a
+// few seconds at a time, so that a long pause cannot fill the buffer.
+const PAUSED_KEEP_AFTER_PICTURE_SECONDS = 1;
+const PAUSED_KEEP_LIVE_SECONDS = 10;
+const PAUSED_TRIM_STEP_SECONDS = 5;
 
 /**
  * Create an fMP4 relay player that manages MSE playback from Socket.IO media events.
@@ -82,14 +91,12 @@ export function createFmp4RelayPlayer(opts) {
     // the latest request: stop(), a newer request and a terminal error all move
     // the count on, so an answer already in flight cannot act afterwards.
     let initRequestEpoch = 0;
-    // Rebuilds since media last went into a SourceBuffer (see
-    // handleSourceBufferFailure). Media appended to a rebuilt SourceBuffer ends
-    // the failure episode and sets this back to 0.
+    // Rebuilds since the picture last played (see handleSourceBufferFailure).
+    // Playback that goes on for a second ends the failure episode and sets this
+    // back to 0. Media going into the SourceBuffer does not: a browser can take
+    // a stream that its decoder then rejects.
     let failureRecoveries = 0;
-    // The append in progress is media, not an init segment (which alone does
-    // not show that a rebuilt SourceBuffer works).
-    let appendingMedia = false;
-    const initSegments = new WeakSet();
+    let playingTicks = 0;
     let lastQueueDropWarnAt = 0;
     // The cushion of buffered media kept ahead of the playhead; see relayLiveSync.
     let targetSeconds = TARGET_START_SECONDS;
@@ -160,12 +167,10 @@ export function createFmp4RelayPlayer(opts) {
         const item = appendQueue.shift();
         queueBytes -= item.byteLength;
 
-        appendingMedia = !initSegments.has(item);
         try {
             sourceBuffer.appendBuffer(item);
         } catch (err) {
             isAppending = false;
-            appendingMedia = false;
             if (err.name === 'QuotaExceededError') {
                 trimBuffer();
                 appendQueue.unshift(item);
@@ -186,7 +191,7 @@ export function createFmp4RelayPlayer(opts) {
      * The broken MediaSource is let go at once, with the queue and the
      * generation, so nothing more is queued for it or appended to it, and the
      * player rebuilds from a fresh init segment. A failure episode lasts until
-     * media goes into a rebuilt SourceBuffer. It is rebuilt at most
+     * a rebuilt player has played for a second. It is rebuilt at most
      * MAX_INIT_TIMEOUT_RETRIES times; the failure after that is reported once,
      * as the player's error.
      */
@@ -233,6 +238,22 @@ export function createFmp4RelayPlayer(opts) {
                 }
             }
         } catch { }
+    }
+
+    /**
+     * Throw away what a paused viewer will never see: the media between the
+     * paused picture and the last seconds of the stream. Playing again goes to
+     * the live end, so nothing in between is missed. The browser removes up to
+     * the next keyframe, so what is left can be decoded.
+     */
+    function trimWhilePaused() {
+        if (!userPaused || !sourceBuffer || sourceBuffer.updating) return;
+        const range = getLiveBufferedRange();
+        if (!range) return;
+        const from = Math.max(range.start, videoElement.currentTime + PAUSED_KEEP_AFTER_PICTURE_SECONDS);
+        const to = range.end - PAUSED_KEEP_LIVE_SECONDS;
+        if (to - from < PAUSED_TRIM_STEP_SECONDS) return;
+        try { sourceBuffer.remove(from, to); } catch { }
     }
 
     function getLiveBufferedRange() {
@@ -376,6 +397,7 @@ export function createFmp4RelayPlayer(opts) {
             // play takes the playhead to the live edge.
             lastPlayTime = -1;
             stallTicks = 0;
+            playingTicks = 0;
             return;
         }
         const now = Date.now();
@@ -412,6 +434,12 @@ export function createFmp4RelayPlayer(opts) {
         } else {
             stallTicks = 0;
         }
+        if (failureRecoveries > 0) {
+            const moved = lastPlayTime >= 0 && currentTime - lastPlayTime >= STALL_TIME_EPSILON_SECONDS;
+            playingTicks = moved ? playingTicks + 1 : 0;
+            // The picture plays again: whatever failed before is over.
+            if (playingTicks >= PLAYING_TICKS_AFTER_REBUILD) failureRecoveries = 0;
+        }
         lastPlayTime = currentTime;
 
         if (videoElement.paused && started && ahead >= START_BUFFER_SECONDS) play();
@@ -433,6 +461,7 @@ export function createFmp4RelayPlayer(opts) {
         }
         lastPlayTime = -1;
         stallTicks = 0;
+        playingTicks = 0;
     }
 
     function clearInitRetryTimer() {
@@ -554,9 +583,7 @@ export function createFmp4RelayPlayer(opts) {
             lastStallAt = 0;
             lastSwitchAt = Date.now();
             clearQueue();
-            const initBuffer = toUint8Array(data.initSegment);
-            initSegments.add(initBuffer);
-            enqueue(initBuffer);
+            enqueue(toUint8Array(data.initSegment));
             processQueue();
             return;
         }
@@ -673,11 +700,7 @@ export function createFmp4RelayPlayer(opts) {
                 const onUpdateEnd = () => {
                     if (sourceBuffer !== currentSourceBuffer) return;
                     isAppending = false;
-                    // Media went in: whatever failed before, this SourceBuffer works.
-                    if (appendingMedia) {
-                        appendingMedia = false;
-                        failureRecoveries = 0;
-                    }
+                    trimWhilePaused();
                     processQueue();
                     maybeStartPlayback();
                 };
@@ -717,7 +740,6 @@ export function createFmp4RelayPlayer(opts) {
                 // Append init segment first
                 setState('buffering');
                 const initBuffer = toUint8Array(initSegment);
-                initSegments.add(initBuffer);
                 appendQueue.unshift(initBuffer);
                 queueBytes += initBuffer.byteLength;
                 processQueue();
@@ -756,7 +778,6 @@ export function createFmp4RelayPlayer(opts) {
         clearBufferingTimer();
         clearQueue();
         isAppending = false;
-        appendingMedia = false;
         started = false;
         sequenceMode = false;
         setPlaybackRate(1);

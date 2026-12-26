@@ -54,7 +54,7 @@ test('a stable relay steps back up 25% every 30 s and releases the limit at the 
 
 // A relay recorder that errors or stops by itself is restarted, but a recorder
 // that fails every time must not restart in a tight loop: three restarts per
-// minute, then the relay stays down until something else changes.
+// minute, then the next one waits until that minute is over.
 test('relay recorder restarts are allowed up to the cap, then denied until the window moves on', async () => {
     const { allowRelayRecorderRestart } = await relayRecorderFormatModule;
     const budget = { max: 3, windowMs: 60_000 };
@@ -122,4 +122,43 @@ test('the restart budget reports exhaustion once, and starts over after a reset 
     assert.equal(budget.request(), 'restart');
     assert.equal(budget.request(), 'restart');
     assert.equal(budget.request(), 'exhausted');
+});
+
+test('an exhausted restart budget tells how long until the next restart', async () => {
+    const { createRelayRecorderRestartBudget } = await relayRecorderFormatModule;
+    let now = 1_000;
+    const budget = createRelayRecorderRestartBudget({ now: () => now });
+    assert.equal(budget.retryInMs(), 0);
+    for (const at of [1_000, 2_000, 3_000]) {
+        now = at;
+        assert.equal(budget.request(), 'restart');
+    }
+    now = 4_000;
+    assert.equal(budget.request(), 'exhausted');
+    assert.equal(budget.retryInMs(), 57_000);
+    now += budget.retryInMs();
+    assert.equal(budget.retryInMs(), 0);
+    assert.equal(budget.request(), 'restart');
+});
+
+test('the relay recorder is started once, and restarted once when something changes under it', async () => {
+    const { decideRelayRecorderAction } = await relayRecorderFormatModule;
+    const decide = (over) => decideRelayRecorderAction({
+        relayViewerCount: 1,
+        running: true,
+        settingsChanged: false,
+        ...over,
+    });
+
+    assert.equal(decide({}), 'none');
+    assert.equal(decide({ settingsChanged: true }), 'restart');
+    // The MP4 recorder failed: none runs, and the format changed. One start.
+    assert.equal(decide({ running: false, settingsChanged: true }), 'start');
+    assert.equal(decide({ running: false }), 'start');
+    // The second viewer does not restart it.
+    assert.equal(decide({ relayViewerCount: 2 }), 'none');
+    // Nobody there: nothing records, whatever changes.
+    assert.equal(decide({ relayViewerCount: 0 }), 'stop');
+    assert.equal(decide({ relayViewerCount: 0, running: false }), 'none');
+    assert.equal(decide({ relayViewerCount: 0, running: false, settingsChanged: true }), 'none');
 });

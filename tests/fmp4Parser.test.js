@@ -290,3 +290,32 @@ test('mdat without moof emits missing-moof error and recovers on next fragment',
     assert.equal(fragments.length, 1);
     assert.equal(fragments[0].hasVideo, true);
 });
+
+test('a second init segment keeps its ftyp box, and a moov alone takes the last one', () => {
+    const parser = new FMP4Parser();
+    const inits = [];
+    const fragments = [];
+    parser.on('init', ({ initSegment }) => inits.push(initSegment));
+    parser.on('fragment', (fragment) => fragments.push(fragment));
+    const firstFtyp = box('ftyp', Buffer.from('iso5'));
+    const secondFtyp = box('ftyp', Buffer.from('iso6'));
+    const moov = box('moov', trak(1, 'vide'));
+    const audioMoov = box('moov', trak(1, 'soun'));
+
+    parser.push(Buffer.concat([firstFtyp, moov]));
+    parser.push(moov);
+    parser.push(Buffer.concat([secondFtyp, audioMoov, moofForTrack(1), box('mdat', Buffer.from([1]))]));
+
+    assert.deepEqual(inits, [
+        Buffer.concat([firstFtyp, moov]),
+        Buffer.concat([firstFtyp, moov]),
+        Buffer.concat([secondFtyp, audioMoov]),
+    ]);
+    assert.equal(fragments.length, 1);
+    assert.equal(fragments[0].hasVideo, false, 'the tracks are those of the latest init segment');
+    assert.equal(fragments[0].data.readUInt32BE(4), 0x6d6f6f66, 'the init boxes are not part of the fragment');
+
+    parser.reset();
+    parser.push(moov);
+    assert.deepEqual(inits.at(-1), moov, 'reset forgets the ftyp');
+});

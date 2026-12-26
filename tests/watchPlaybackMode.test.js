@@ -7,7 +7,7 @@ test('relay-first playback is disabled for AV1 WebRTC-only rooms', async () => {
     const { shouldPreferRelayPlayback } = await watchPlaybackModeModule;
 
     assert.equal(shouldPreferRelayPlayback({
-        isTunnelOrigin: true,
+        directVideoUnlikely: true,
         hasTurnServer: false,
         relayAllowed: false,
     }), false);
@@ -17,10 +17,24 @@ test('relay-first playback stays enabled for tunnel viewers when TURN is unavail
     const { shouldPreferRelayPlayback } = await watchPlaybackModeModule;
 
     assert.equal(shouldPreferRelayPlayback({
-        isTunnelOrigin: true,
+        directVideoUnlikely: true,
         hasTurnServer: false,
         relayAllowed: true,
     }), true);
+});
+
+test('the server\'s word on its video ports decides the first mode, the address only without it', async () => {
+    const { isDirectVideoUnlikely, shouldPreferRelayPlayback } = await watchPlaybackModeModule;
+
+    assert.equal(isDirectVideoUnlikely({ videoPorts: 'open', isTunnelOrigin: true }), false);
+    assert.equal(isDirectVideoUnlikely({ videoPorts: 'closed', isTunnelOrigin: false }), true);
+    assert.equal(isDirectVideoUnlikely({ videoPorts: 'unknown', isTunnelOrigin: true }), true);
+    assert.equal(isDirectVideoUnlikely({ videoPorts: 'unknown', isTunnelOrigin: false }), false);
+    assert.equal(isDirectVideoUnlikely(), false);
+
+    // TURN carries direct video where the ports cannot.
+    assert.equal(shouldPreferRelayPlayback({ directVideoUnlikely: true, hasTurnServer: true }), false);
+    assert.equal(shouldPreferRelayPlayback({ directVideoUnlikely: false }), false);
 });
 
 test('WebRTC AV1 support comes from loaded receive RTP capabilities, not MP4 support', async () => {

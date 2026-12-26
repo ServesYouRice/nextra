@@ -37,8 +37,8 @@ export function raiseRelayBitrate(limitBitsPerSecond, targetBitsPerSecond) {
 
 // A relay recorder that errors or stops by itself is restarted, but one that
 // fails every time must not restart in a tight loop. Three restarts per minute;
-// after that the relay stays down until something else (a viewer joining or
-// leaving, a new share) starts a recorder.
+// after that the next one waits until the minute is over (retryInMs), unless
+// something else (a viewer joining or leaving, a new share) starts a recorder.
 export const RELAY_RECORDER_RESTART_BUDGET = Object.freeze({ max: 3, windowMs: 60_000 });
 
 // `history` holds the times of the restarts already made. Returns whether one
@@ -76,9 +76,31 @@ export function createRelayRecorderRestartBudget({ now = Date.now, max, windowMs
             exhaustedReported = true;
             return 'exhausted';
         },
+        // How long until request() can answer 'restart' again; 0 when it can now.
+        retryInMs() {
+            const limit = max ?? RELAY_RECORDER_RESTART_BUDGET.max;
+            const span = windowMs ?? RELAY_RECORDER_RESTART_BUDGET.windowMs;
+            const at = now();
+            const recent = history.filter((restartedAt) => at - restartedAt < span);
+            if (recent.length < limit) return 0;
+            return recent[recent.length - limit] + span - at;
+        },
         reset() {
             history = [];
             exhaustedReported = false;
         },
     };
+}
+
+// What the host does with its relay recorder when something it depends on
+// changed: start one, stop it, restart it, or leave it alone. The recording is a
+// second full upload, so one runs only while relay viewers are there. It
+// restarts for new recording settings and for a new audience (the last relay
+// viewer left and another came, which the server counts: the count alone can read
+// 1 before and after), because the server dropped the old recording with the old
+// audience. A recorder that is only now started has all that already.
+export function decideRelayRecorderAction({ relayViewerCount, running, settingsChanged }) {
+    if (relayViewerCount === 0) return running ? 'stop' : 'none';
+    if (!running) return 'start';
+    return settingsChanged ? 'restart' : 'none';
 }

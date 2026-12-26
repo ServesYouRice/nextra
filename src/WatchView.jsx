@@ -5,6 +5,7 @@ import { createFmp4RelayPlayer } from './lib/fmp4RelayPlayer';
 import {
     hasWebRtcReceiveCodec,
     isAv1PlaybackUnsupported,
+    isDirectVideoUnlikely,
     shouldPreferRelayPlayback,
     RELAY_PLAYBACK_UNSUPPORTED_MESSAGE,
     canPlayRelayFormat,
@@ -27,6 +28,7 @@ import {
     createRecoveryGuard,
     isAttemptCurrent,
     isSupersededAttemptError,
+    recoverPlayback,
     SupersededAttemptError,
     waitForTransportConnected,
     withDeadline,
@@ -141,6 +143,7 @@ export default function WatchView({ initialCode = '' }) {
     const [joined, setJoined] = useState(false);
     const [joinedRoomCode, setJoinedRoomCode] = useState(normalizeRoomCode(initialCode));
     const [watching, setWatching] = useState(false);
+    const [pictureShown, setPictureShown] = useState(false);
     const [error, setError] = useState('');
     const [codeError, setCodeError] = useState(false);
     const [unknownRoom, setUnknownRoom] = useState(false);
@@ -167,6 +170,8 @@ export default function WatchView({ initialCode = '' }) {
     const [playbackMode, setPlaybackMode] = useState('');
     const [hasTurnServer, setHasTurnServer] = useState(false);
     const [roomHasTurnServer, setRoomHasTurnServer] = useState(false);
+    // What the server says about its video ports for this viewer.
+    const [videoPorts, setVideoPorts] = useState('unknown');
     const [ingestMode, setIngestMode] = useState('browser');
     const [relayAllowed, setRelayAllowed] = useState(true);
     const [obsVideoCodec, setObsVideoCodec] = useState(null);
@@ -199,6 +204,8 @@ export default function WatchView({ initialCode = '' }) {
     const mediaSourceRef = useRef(null);
     const sourceBufferRef = useRef(null);
     const userPausedRef = useRef(false);
+    // The attempt whose relay start is on its way, if one is.
+    const [relayStartingId, setRelayStartingId] = useState(null);
     const relayCleanupRef = useRef(null);
     const relaySubscribedRef = useRef(false);
     // The ledger claim of the relay-consume-start whose subscription cleanupPlayback releases.
@@ -344,6 +351,11 @@ export default function WatchView({ initialCode = '' }) {
         },
     });
 
+    // Whether the <video> has shown a picture of what it plays now. It gets one
+    // some time after the connection stands, and starts over with new media.
+    // Sound alone is no picture: only a decoded frame has a size.
+    const syncPictureShown = useCallback((evt) => setPictureShown(evt.currentTarget.videoWidth > 0), []);
+
     const syncMutedState = useCallback((muted) => {
         if (videoRef.current) {
             videoRef.current.muted = muted;
@@ -472,8 +484,9 @@ export default function WatchView({ initialCode = '' }) {
     const isTunnelOrigin = /\.trycloudflare\.com$/i.test(window.location.hostname)
         || /\.cloudflare/i.test(window.location.hostname);
     const effectiveTurnAvailability = roomHasTurnServer || hasTurnServer;
+    const directVideoUnlikely = isDirectVideoUnlikely({ videoPorts, isTunnelOrigin });
     const preferRelayFirst = shouldPreferRelayPlayback({
-        isTunnelOrigin,
+        directVideoUnlikely,
         hasTurnServer: effectiveTurnAvailability,
         relayAllowed,
     });
@@ -483,6 +496,7 @@ export default function WatchView({ initialCode = '' }) {
             if (typeof data.hasTurnServer === 'boolean') {
                 setHasTurnServer(data.hasTurnServer);
             }
+            if (typeof data.videoPorts === 'string') setVideoPorts(data.videoPorts);
         };
 
         socket.on('server-config', onServerConfig);
@@ -589,17 +603,17 @@ export default function WatchView({ initialCode = '' }) {
             }
 
             // Wait for the ICE/DTLS connection to actually establish, with a timeout.
-            // Tunnel viewers get a very short timeout (2s) — mediasoup WebRTC cannot
-            // work through a Cloudflare tunnel (no UDP), so fail fast and fall back
+            // Viewers who cannot reach the video ports get a very short timeout (2s):
+            // a Cloudflare tunnel, for one, carries no UDP. Fail fast and fall back
             // to relay playback instead of wasting time on unreachable candidates.
-            const shouldFailFastForTunnel = isTunnelOrigin && !turnAvailable && !forceProbe;
-            const iceTimeoutMs = shouldFailFastForTunnel ? 2000 : 8000;
+            const shouldFailFast = directVideoUnlikely && !turnAvailable && !forceProbe;
+            const iceTimeoutMs = shouldFailFast ? 2000 : 8000;
             await waitForTransportConnected(recvTransport, {
                 timeoutMs: iceTimeoutMs,
-                timeoutMessage: shouldFailFastForTunnel
+                timeoutMessage: shouldFailFast
                     ? canUseRelay
-                        ? 'WebRTC cannot work through a Cloudflare tunnel (UDP is blocked). A TURN server is required, or use Relay mode instead.'
-                        : 'WebRTC cannot work through a Cloudflare tunnel (UDP is blocked). A TURN server is required for this room.'
+                        ? 'WebRTC cannot reach the server from here (a tunnel, or its video ports are closed). A TURN server is required, or use Relay mode instead.'
+                        : 'WebRTC cannot reach the server from here (a tunnel, or its video ports are closed). A TURN server is required for this room.'
                     : 'WebRTC connection timed out (ICE could not connect). Try refreshing or check firewall settings.',
                 onStateChange: (state) => console.log(`[Nextra] ICE connection state: ${state}`),
             });
@@ -615,7 +629,7 @@ export default function WatchView({ initialCode = '' }) {
             // was superseded; the refs belong to whoever superseded it.
             throw attempt.settleFailure(err);
         }
-    }, [socket, consumeProducer, isTunnelOrigin, effectiveTurnAvailability, relayAllowed]);
+    }, [socket, consumeProducer, directVideoUnlikely, effectiveTurnAvailability, relayAllowed]);
 
     // Every await below is followed by an attempt check before the next shared
     // write. The attempt owns its relay claim from the emit of
@@ -632,9 +646,11 @@ export default function WatchView({ initialCode = '' }) {
     // Before playback is established the start rejects with that failure, so
     // its caller can fall back or report it; afterwards playback ends there, the
     // viewer sees why and gets Watch Stream back.
-    const startRelayPlayback = useCallback(async () => {
-        const attempt = beginPlaybackAttempt(activePlaybackAttemptRef);
+    const startRelayPlayback = useCallback(async ({
+        attempt = beginPlaybackAttempt(activePlaybackAttemptRef),
+    } = {}) => {
         if (!videoRef.current) throw new Error('Video element not found');
+        setRelayStartingId(attempt.id);
 
         let mimeType = 'video/webm;codecs=vp8,opus';
         let initResultData;
@@ -892,8 +908,8 @@ export default function WatchView({ initialCode = '' }) {
                 mediaDebugLog('[Nextra] get-media-init not cached yet, waiting for live media-init...');
             }
 
-            // When the relay recorder is prewarmed (tunnel with no TURN), a
-            // recorder restart happens when we join.  We MUST wait for the live
+            // The first relay viewer is what makes the host start its recorder
+            // (or restart the one it kept for an earlier audience). We MUST wait for the live
             // media-init event before creating the MediaSource — that event
             // flushes stale chunks from the old recorder so the first thing
             // appended to the SourceBuffer is the fresh WebM init segment.
@@ -901,7 +917,7 @@ export default function WatchView({ initialCode = '' }) {
             // need the live event to synchronise the queue.
             const needsLiveInit = !initResultData?.init?.mimeType
                 || !Number.isSafeInteger(initResultData?.init?.generation)
-                || (isTunnelOrigin && relayStart.relayViewerCount === 1);
+                || ((isTunnelOrigin || directVideoUnlikely) && relayStart.relayViewerCount === 1);
 
             if (needsLiveInit) {
                 const liveInit = liveInitPayload || await untilCleanedUp(new Promise((resolve, reject) => {
@@ -1008,8 +1024,10 @@ export default function WatchView({ initialCode = '' }) {
                 ownedClaim = null;
             }
             throw attempt.settleFailure(err);
+        } finally {
+            setRelayStartingId((id) => (id === attempt.id ? null : id));
         }
-    }, [socket, playVideoElement, isTunnelOrigin, subscriptionLedger, cleanupPlayback]);
+    }, [socket, playVideoElement, isTunnelOrigin, directVideoUnlikely, subscriptionLedger, cleanupPlayback]);
 
     useEffect(() => {
         if (!joined) return undefined;
@@ -1510,7 +1528,7 @@ export default function WatchView({ initialCode = '' }) {
 
         if (preferRelayFirst) {
             try {
-                console.log('[Nextra] Starting relay playback first for public tunnel viewer.');
+                console.log('[Nextra] Starting relay playback first: direct video is not expected to reach this viewer.');
                 await startRelayPlayback();
                 if (watchTimedOut) return;
                 console.log('[Nextra] Relay playback connected.');
@@ -1682,23 +1700,21 @@ export default function WatchView({ initialCode = '' }) {
 
             setWatchLoading(true);
             try {
-                if (previousPlaybackMode === 'relay') {
-                    await startRelayPlayback();
-                } else {
-                    try {
-                        await withDeadline(activePlaybackAttemptRef, (attempt) => startMediasoupPlayback({
-                            relayAllowedOverride: relayAllowed,
-                            turnAvailableOverride: roomHasTurnServer || hasTurnServer,
-                            attempt,
-                        }));
-                    } catch (err) {
-                        // A session that ended meanwhile starts no relay either.
-                        if (isSupersededAttemptError(err) || !session.isCurrent() || relayAllowed === false) throw err;
+                await recoverPlayback(activePlaybackAttemptRef, {
+                    startWebRtc: previousPlaybackMode === 'relay' ? null : (attempt) => startMediasoupPlayback({
+                        relayAllowedOverride: relayAllowed,
+                        turnAvailableOverride: roomHasTurnServer || hasTurnServer,
+                        attempt,
+                    }),
+                    startRelay: previousPlaybackMode === 'relay' || relayAllowed !== false
+                        ? (attempt) => startRelayPlayback({ attempt })
+                        : null,
+                    onWebRtcFailed: (err) => {
                         console.warn('[Nextra] Recovered WebRTC transport failed; trying relay:', err.message);
                         cleanupPlayback();
-                        await startRelayPlayback();
-                    }
-                }
+                    },
+                    isSessionCurrent: () => session.isCurrent(),
+                });
                 setError('');
             } catch (err) {
                 // Whoever superseded the attempt, or ended the session, owns the view now.
@@ -1810,22 +1826,22 @@ export default function WatchView({ initialCode = '' }) {
                     try {
                         if (wasFallbackMode) {
                             enterFallbackMode();
-                        } else if (previousPlaybackMode === 'relay') {
-                            await startRelayPlayback();
                         } else {
-                            try {
-                                await withDeadline(activePlaybackAttemptRef, (attempt) => startMediasoupPlayback({
+                            await recoverPlayback(activePlaybackAttemptRef, {
+                                startWebRtc: previousPlaybackMode === 'relay' ? null : (attempt) => startMediasoupPlayback({
                                     relayAllowedOverride: response.relayAllowed,
                                     turnAvailableOverride: !!response.hasRoomTurnServer || hasTurnServer,
                                     attempt,
-                                }));
-                            } catch (err) {
-                                // A session that ended meanwhile starts no relay either.
-                                if (isSupersededAttemptError(err) || !session.isCurrent() || response.relayAllowed === false) throw err;
-                                console.warn('[Nextra] Reconnected WebRTC playback failed; trying relay:', err.message);
-                                cleanupPlayback();
-                                await startRelayPlayback();
-                            }
+                                }),
+                                startRelay: previousPlaybackMode === 'relay' || response.relayAllowed !== false
+                                    ? (attempt) => startRelayPlayback({ attempt })
+                                    : null,
+                                onWebRtcFailed: (err) => {
+                                    console.warn('[Nextra] Reconnected WebRTC playback failed; trying relay:', err.message);
+                                    cleanupPlayback();
+                                },
+                                isSessionCurrent: () => session.isCurrent(),
+                            });
                         }
                     } catch (err) {
                         // Whoever superseded the attempt, or ended the session, owns the view now.
@@ -1920,19 +1936,23 @@ export default function WatchView({ initialCode = '' }) {
 
     // Only while a WebRTC playback is running; Leave Room or a relay start ends it.
     const hostPictureStopped = pictureInterrupted && watching && playbackMode === 'mediasoup' && !fallbackMode;
+    // The connection stands, and no frame has come over it yet.
+    const waitingForPicture = watching && playbackMode === 'mediasoup' && !fallbackMode && !pictureShown;
     const playbackStatus = fallbackMode
         ? `Relay Mode (${fallbackCodec || 'unknown'}) - ${fallbackState || 'initializing'}`
         : watching && playbackMode === 'relay'
             ? 'Compatibility relay mode active (higher latency).'
             : hostPictureStopped
                 ? 'Waiting for the host\'s picture to come back.'
-                : watching
-                    ? ingestMode === 'obs'
-                        ? 'OBS WebRTC mode active (lowest latency).'
-                        : 'WebRTC mode active (lowest latency).'
-                    : '';
+                : waitingForPicture
+                    ? 'Connected. Waiting for the first picture.'
+                    : watching
+                        ? ingestMode === 'obs'
+                            ? 'OBS WebRTC mode active (lowest latency).'
+                            : 'WebRTC mode active (lowest latency).'
+                        : '';
     // A picture is on the screen: the LIVE badge shows, and the control bar may rest.
-    const pictureLive = (watching && !hostPictureStopped && !hostReconnectingReason)
+    const pictureLive = (watching && !waitingForPicture && !hostPictureStopped && !hostReconnectingReason)
         || (fallbackMode && fallbackState === 'playing');
     const viewerStatus = describeViewerStatus({
         watching,
@@ -1941,6 +1961,7 @@ export default function WatchView({ initialCode = '' }) {
         fallbackState,
         quality: connectionQuality?.quality,
         pictureInterrupted: hostPictureStopped,
+        pictureShown,
     });
     const statusPanelShown = statusPanelOpen && Boolean(viewerStatus);
     const controlsShown = !pictureLive || controlsAwake || statusPanelShown;
@@ -2107,6 +2128,9 @@ export default function WatchView({ initialCode = '' }) {
                                 muted={isMuted}
                                 onPlay={() => { userPausedRef.current = false; }}
                                 onPause={() => { userPausedRef.current = true; }}
+                                onEmptied={() => setPictureShown(false)}
+                                onLoadedData={syncPictureShown}
+                                onResize={syncPictureShown}
                                 onVolumeChange={(evt) => {
                                     setIsMuted(evt.target.muted);
                                     setVolume(evt.target.volume);
@@ -2130,10 +2154,18 @@ export default function WatchView({ initialCode = '' }) {
                                     role={hasProducer && !pictureStarting ? undefined : 'status'}
                                 >
                                     {pictureStarting ? (
-                                        <p className="video-overlay-status watch-state-title">
-                                            <span className="spinner" aria-hidden="true" />
-                                            Starting the picture…
-                                        </p>
+                                        <>
+                                            <p className="video-overlay-status watch-state-title">
+                                                <span className="spinner" aria-hidden="true" />
+                                                Starting the picture…
+                                            </p>
+                                            {relayStartingId !== null && (
+                                                <p className="watch-state-sub">
+                                                    Direct video is not available here, so the backup connection is starting.
+                                                    This can take a few seconds.
+                                                </p>
+                                            )}
+                                        </>
                                     ) : hasProducer ? (
                                         <button
                                             className="btn btn-primary btn-main"

@@ -1,10 +1,10 @@
 # CLAUDE.md
 
-## Checks in Claude web sessions
+## Checks before a push
 
 - In Claude web sessions, `.claude/hooks/session-start.sh` installs the dependencies.
 - Run `.claude/hooks/check.sh` before every push and pull request.
-- Pushes and pull requests are blocked until it passes on the exact code being pushed.
+- In every Claude session, on the web or on your own computer, `.claude/hooks/require-checks.sh` blocks pushes and pull requests until it passes on the exact code being pushed.
 - Never bypass, skip or weaken checks to get past this gate.
 - If a check cannot run, tell the user.
 

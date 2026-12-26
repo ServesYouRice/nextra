@@ -1808,13 +1808,57 @@ test('a WHIP probe ends when a newer probe of the room replaces it, when its DTL
     }
 });
 
-test('the public WHIP router has no probe (section-49e0545c60d121dd3e784d86/Q-002)', { concurrency: false }, async () => {
-    const h = await startProbeHarness('whip-probe-not-public', { publicEndpoint: true });
+test('the public WHIP router answers a probe for an OBS elsewhere, to the host token only, and forwards nothing', { concurrency: false }, async () => {
+    const h = await startProbeHarness('whip-probe-public', { publicEndpoint: true });
     try {
+        assert.equal((await h.probe({ headers: { Authorization: 'Bearer not-the-host-token' } })).status, 403);
         const response = await h.probe();
-        assert.equal(response.status, 404);
-        assert.deepEqual(h.transports, []);
+        assert.equal(response.status, 201);
+        const location = response.headers.get('location');
+        assert.match(location, new RegExp(`^${h.probeUrl}/[0-9a-f]{32}$`));
+        assert.equal(h.transports.length, 1);
+        h.transports[0].emit('dtlsstatechange', 'connected');
+        assert.deepEqual(h.transports[0].producers, []);
         assertRoomUntouchedByProbe(h);
+
+        assert.equal((await h.deleteProbe(location, {})).status, 403);
+        assert.equal((await h.deleteProbe(location)).status, 200);
+        assert.equal(h.transports[0].closed, true);
+        assert.deepEqual(h.emitted, []);
+        assert.deepEqual(h.hostMetrics, []);
+
+        config.PUBLIC_WHIP_ENABLED = false;
+        assert.equal((await h.probe()).status, 404, 'public WHIP turned off');
+        assert.equal(h.transports.length, 1);
+    } finally {
+        await h.close();
+    }
+});
+
+test('public probes are limited per client like starts, and leave the starts their own count', { concurrency: false }, async (t) => {
+    overridePublicWhipConfig(t, { PUBLIC_WHIP_RATE_LIMIT_MAX: 2 });
+    const h = await startProbeHarness('whip-probe-public-limit', { publicEndpoint: true });
+    try {
+        assert.equal((await h.probe()).status, 201);
+        assert.equal((await h.probe()).status, 201);
+        assert.equal((await h.probe()).status, 429);
+        assert.equal(h.transports.length, 2, 'a refused probe makes no transport');
+        assert.equal((await h.startRoomSession()).status, 201, 'the room can still go live');
+    } finally {
+        await h.close();
+    }
+});
+
+test('public probes and starts share the cap on what is being set up at once', { concurrency: false }, async (t) => {
+    overridePublicWhipConfig(t, { PUBLIC_WHIP_MAX_PENDING_STARTS: 0 });
+    const h = await startProbeHarness('whip-probe-public-cap', { publicEndpoint: true });
+    try {
+        assert.equal((await h.probe()).status, 503);
+        assert.deepEqual(h.transports, []);
+        config.PUBLIC_WHIP_MAX_PENDING_STARTS = 1;
+        // One at a time is fine: each gives its place back when it is answered.
+        assert.equal((await h.probe()).status, 201);
+        assert.equal((await h.probe()).status, 201);
     } finally {
         await h.close();
     }
