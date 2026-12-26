@@ -37,8 +37,8 @@ export function raiseRelayBitrate(limitBitsPerSecond, targetBitsPerSecond) {
 
 // A relay recorder that errors or stops by itself is restarted, but one that
 // fails every time must not restart in a tight loop. Three restarts per minute;
-// after that the relay stays down until something else (a viewer joining or
-// leaving, a new share) starts a recorder.
+// after that the next one waits until the minute is over (retryInMs), unless
+// something else (a viewer joining or leaving, a new share) starts a recorder.
 export const RELAY_RECORDER_RESTART_BUDGET = Object.freeze({ max: 3, windowMs: 60_000 });
 
 // `history` holds the times of the restarts already made. Returns whether one
@@ -76,9 +76,37 @@ export function createRelayRecorderRestartBudget({ now = Date.now, max, windowMs
             exhaustedReported = true;
             return 'exhausted';
         },
+        // How long until request() can answer 'restart' again; 0 when it can now.
+        retryInMs() {
+            const limit = max ?? RELAY_RECORDER_RESTART_BUDGET.max;
+            const span = windowMs ?? RELAY_RECORDER_RESTART_BUDGET.windowMs;
+            const at = now();
+            const recent = history.filter((restartedAt) => at - restartedAt < span);
+            if (recent.length < limit) return 0;
+            return recent[recent.length - limit] + span - at;
+        },
         reset() {
             history = [];
             exhaustedReported = false;
         },
     };
+}
+
+// What the host does with its relay recorder when something it depends on
+// changed: start one, stop it, restart it, or leave it alone. One recorder runs
+// while relay viewers are there (or may come soon: `prewarm`). It restarts for
+// the first relay viewer, so that viewer starts on fresh data, and for new
+// recording settings. A recorder that is only now started has the new settings
+// already.
+export function decideRelayRecorderAction({
+    relayViewerCount,
+    previousRelayViewerCount,
+    prewarm,
+    running,
+    settingsChanged,
+}) {
+    if (relayViewerCount === 0 && !prewarm) return running ? 'stop' : 'none';
+    if (!running) return 'start';
+    const firstViewer = relayViewerCount > 0 && previousRelayViewerCount === 0;
+    return firstViewer || settingsChanged ? 'restart' : 'none';
 }

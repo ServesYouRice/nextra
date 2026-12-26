@@ -37,6 +37,7 @@ import {
     RELAY_MP4_MIME_TYPE,
     RELAY_RECORDER_RESTART_BUDGET,
     createRelayRecorderRestartBudget,
+    decideRelayRecorderAction,
     lowerRelayBitrate,
     raiseRelayBitrate,
     selectRelayRecorderFormat,
@@ -711,6 +712,10 @@ export default function HostView() {
     if (relayRestartBudgetRef.current === null) {
         relayRestartBudgetRef.current = createRelayRecorderRestartBudget();
     }
+    // Waits for the restart budget to have room again.
+    const relayRestartTimerRef = useRef(null);
+    // The settings the relay recorder effect saw last.
+    const relayRecorderSettingsRef = useRef([]);
     const obsPasswordRef = useRef('');
     const obsControlChannelRef = useRef(null);
     const obsAutoStatusRef = useRef('');
@@ -1180,8 +1185,17 @@ export default function HostView() {
             const decision = relayRestartBudgetRef.current.request();
             if (decision === 'exhausted') {
                 console.warn(
-                    `[Nextra-Host] Relay recorder restart budget exhausted (${RELAY_RECORDER_RESTART_BUDGET.max} in ${RELAY_RECORDER_RESTART_BUDGET.windowMs / 1000} s); not restarting it again until relay viewers change or sharing restarts.`,
+                    `[Nextra-Host] Relay recorder restart budget exhausted (${RELAY_RECORDER_RESTART_BUDGET.max} in ${RELAY_RECORDER_RESTART_BUDGET.windowMs / 1000} s); the next try is when that time is over.`,
                 );
+            }
+            if (decision !== 'restart' && relayRestartTimerRef.current === null) {
+                relayRestartTimerRef.current = setTimeout(() => {
+                    relayRestartTimerRef.current = null;
+                    // Relay viewers changing may have started one meanwhile.
+                    if (mediaRecorderRef.current) return;
+                    if (relayRestartBudgetRef.current.request() !== 'restart') return;
+                    setRelayRecorderRestartToken((token) => token + 1);
+                }, relayRestartBudgetRef.current.retryInMs());
             }
             if (decision !== 'restart') return;
             setRelayRecorderRestartToken((token) => token + 1);
@@ -1301,12 +1315,12 @@ export default function HostView() {
     // which forgets the room. A stop made while the socket is down goes out on
     // the next connection, which the server does not know as the room's host,
     // so it names the room, its host token and this page's connections
-    // (hostStoppedPayload). A start's compensating stop (createStartAttempt)
-    // stays bare: it acts on the socket's own room.
-    const sendHostStopped = useCallback(() => {
+    // (hostStoppedPayload). A start that was overtaken stops the room it created
+    // itself, which this page may hold no longer or not yet: it passes `room`.
+    const sendHostStopped = useCallback((room) => {
         const payload = hostStoppedPayload({
-            code: roomCodeRef.current,
-            hostToken: hostTokenRef.current,
+            code: room ? room.code : roomCodeRef.current,
+            hostToken: room ? room.hostToken : hostTokenRef.current,
             socketIds: socketIdsRef.current,
         });
         if (payload) socket.emit('host-stopped', payload);
@@ -1722,52 +1736,48 @@ export default function HostView() {
     // initialization/media for late joiners, so viewer churn does not restart the
     // encoder or disrupt viewers already watching. A recorder that errors or stops
     // by itself bumps relayRecorderRestartToken, which runs this effect again with
-    // no recorder, so it starts a new one.
+    // no recorder, so it starts a new one. New recording settings (quality tier,
+    // fps, flush interval, bitrate, format) restart a running recorder once.
     useEffect(() => {
         if (!isSharing) {
             prevRelayViewerCountRef.current = 0;
             relayRestartBudgetRef.current.reset();
+            clearTimeout(relayRestartTimerRef.current);
+            relayRestartTimerRef.current = null;
             return;
         }
 
         const previousRelayViewerCount = prevRelayViewerCountRef.current;
         prevRelayViewerCountRef.current = relayViewerCount;
+        // startRelayRecorder is a new function whenever a setting it records with changes.
+        const settings = [qualityProfile, frameRate, startRelayRecorder];
+        const settingsChanged = settings.some((value, i) => value !== relayRecorderSettingsRef.current[i]);
+        relayRecorderSettingsRef.current = settings;
 
-        if (relayViewerCount > 0 || shouldPrewarmRelay) {
-            if (relayViewerCount > 0 && previousRelayViewerCount === 0 && mediaRecorderRef.current) {
-                stopRelayRecorder();
-                startRelayRecorder();
-            } else if (!mediaRecorderRef.current) {
-                startRelayRecorder();
-            }
-        } else {
-            stopRelayRecorder();
-        }
+        const action = decideRelayRecorderAction({
+            relayViewerCount,
+            previousRelayViewerCount,
+            prewarm: shouldPrewarmRelay,
+            running: !!mediaRecorderRef.current,
+            settingsChanged,
+        });
+        if (action === 'stop' || action === 'restart') stopRelayRecorder();
+        if (action === 'start' || action === 'restart') startRelayRecorder();
     }, [
         isSharing,
         relayViewerCount,
         shouldPrewarmRelay,
         relayRecorderRestartToken,
+        qualityProfile,
+        frameRate,
         startRelayRecorder,
         stopRelayRecorder,
     ]);
 
-    // Recorder parameter changes (quality tier, fps, flush interval, bitrate)
-    // need a restart with the new settings — but only if it is already running;
-    // the membership effect above owns starting it.
-    useEffect(() => {
-        if (!isSharing || !mediaRecorderRef.current) return;
-        stopRelayRecorder();
-        startRelayRecorder();
-    }, [
-        isSharing,
-        qualityProfile,
-        frameRate,
-        relayFlushIntervalMs,
-        effectiveRelayBitsPerSecond,
-        startRelayRecorder,
-        stopRelayRecorder,
-    ]);
+    useEffect(() => () => {
+        clearTimeout(relayRestartTimerRef.current);
+        relayRestartTimerRef.current = null;
+    }, []);
 
     const handleStartSharing = useCallback(async () => {
         // A reclaimed room keeps the ingest mode it was created with, and
@@ -1793,7 +1803,7 @@ export default function HostView() {
         // itself (runObsConfigure).
         const guard = startGuardRef.current;
         const attempt = createStartAttempt(guard, {
-            emitHostStopped: () => socket.emit('host-stopped'),
+            emitHostStopped: sendHostStopped,
             escalate: (message) => console.error(`[Nextra-Host] ${message}`),
         });
         const { op } = attempt;
@@ -1938,6 +1948,8 @@ export default function HostView() {
             setRoomCode(code);
             setHostToken(hostToken || '');
             hostTokenRef.current = hostToken || null;
+            // Now, not with the next render: a failure before that ends this room.
+            roomCodeRef.current = code;
             setObsVideoCodec(createdObsVideoCodec || null);
             setRoomHasTurnServer(!!createdRoomHasTurnServer);
             resumeRoomRef.current = null;

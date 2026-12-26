@@ -231,7 +231,7 @@ export function startOperationGuardFor(key, options) {
  * and producers it acquires, and gives its continuations one stale exit.
  * @param {StartOperationGuard} guard
  * @param {object} effects
- * @param {() => void} effects.emitHostStopped Send host-stopped on the socket.
+ * @param {(room: any) => void} effects.emitHostStopped Send host-stopped for the room this start created.
  * @param {() => void} [effects.stopObsOutput] The stopObsStream fallback.
  * @param {(message: string) => void} [effects.escalate] Reports a state the ordering should rule out.
  */
@@ -245,7 +245,8 @@ export function createStartAttempt(guard, {
     const streams = [];
     /** @type {ClosableLike[]} */
     const closables = [];
-    let createdRoom = false;
+    /** @type {unknown} The answer to this start's create-room. */
+    let createdRoom = null;
     let obsConfigureStarted = false;
     let abandoned = false;
 
@@ -273,7 +274,7 @@ export function createStartAttempt(guard, {
         releaseOwnResources();
         if (guard.mayCompensateShared(op)) {
             if (obsConfigureStarted) stopObsOutput();
-            if (createdRoom) emitHostStopped();
+            if (createdRoom) emitHostStopped(createdRoom);
         }
         guard.settleRoom(op);
         return true;
@@ -322,7 +323,7 @@ export function createStartAttempt(guard, {
                 if (abandonIfStale()) return { stale: true };
             }
             const room = await create();
-            createdRoom = true;
+            createdRoom = room;
             if (guard.roomRequestOvertaken(op)) {
                 // Only a successor whose settle wait ran out can get here. Its
                 // room request may already have replaced this room on the
