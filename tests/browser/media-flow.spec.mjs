@@ -1389,13 +1389,12 @@ test('delayed relay-first viewers select one fresh recorder generation and clean
     const secondViewerPage = await secondViewerContext.newPage();
 
     const code = await startHost(hostPage);
-    await expect.poll(async () => (await getOnlyRoom(request))?.mediaGeneration || 0).toBeGreaterThan(0);
-    const prewarmGeneration = (await getOnlyRoom(request)).mediaGeneration;
     await hostPage.waitForTimeout(2_000);
+    expect((await getOnlyRoom(request)).mediaGeneration, 'nothing is recorded before a relay viewer comes').toBeNull();
 
     await joinAndWatchRelay(firstViewerPage, code, testInfo);
     await expect.poll(async () => (await getOnlyRoom(request))?.mediaGeneration || 0)
-        .toBeGreaterThan(prewarmGeneration);
+        .toBeGreaterThan(0);
     const firstAudienceGeneration = (await getOnlyRoom(request)).mediaGeneration;
 
     await joinAndWatchRelay(secondViewerPage, code, testInfo);
@@ -1426,6 +1425,110 @@ test('delayed relay-first viewers select one fresh recorder generation and clean
 
     await secondViewerContext.close();
     await firstViewerContext.close();
+    await hostContext.close();
+});
+
+// The test server has a public link and no TURN server. The relay recording is a
+// second full upload for the host, so it must not run for viewers who get direct
+// video, and it must be there for one whose direct video fails later.
+test('the host records for the relay only while a relay viewer is there, also one whose direct video failed later', async ({ browser, request }) => {
+    const hostContext = await browser.newContext();
+    const viewerContext = await browser.newContext();
+    const hostPage = await hostContext.newPage();
+    const viewerPage = await viewerContext.newPage();
+    await trackHostRecorders(hostPage);
+    await installViewerSocketControl(viewerPage);
+    await installWebRtcStall(viewerPage);
+    const recorderStates = () => hostPage.evaluate(() => window.__nextraRecorders.map((recorder) => recorder.state));
+
+    const code = await startHost(hostPage);
+    await joinAndWatch(viewerPage, code);
+    await hostPage.waitForTimeout(2_000);
+    expect(await recorderStates()).toEqual([]);
+
+    // Direct video stops working for this viewer. Nobody touches the host page.
+    await viewerPage.evaluate(() => Object.assign(window.__nextraStall, { blockIce: true, hangPlay: true }));
+    await viewerPage.evaluate(() => window.__nextraSocketControl.sockets.at(-1).close());
+    await expect(viewerPage.getByText('the backup connection is starting')).toBeVisible({ timeout: 30_000 });
+    await expect(viewerPage.getByText(/relay mode active/i)).toBeVisible();
+    await expect(viewerPage.getByText('the backup connection is starting')).toHaveCount(0);
+    await expect.poll(() => videoTime(viewerPage)).toBeGreaterThan(1);
+    expect(await recorderStates()).toEqual(['recording']);
+
+    // Its connection drops and comes back: the relay does too.
+    await viewerPage.evaluate(() => window.__nextraSocketControl.sockets.at(-1).close());
+    await expect.poll(async () => (await recorderStates()).length).toBe(2);
+    await expect(viewerPage.getByText(/relay mode active/i)).toBeVisible();
+    await expect.poll(() => videoTime(viewerPage)).toBeGreaterThan(1);
+    expect(await recorderStates()).toEqual(['inactive', 'recording']);
+
+    await viewerPage.getByRole('button', { name: 'Leave Room' }).click();
+    await expect.poll(recorderStates).toEqual(['inactive', 'inactive']);
+
+    await hostPage.getByRole('button', { name: 'Stop Sharing' }).click();
+    await confirmStopIfPrompted(hostPage);
+    await expect.poll(async () => getRoomByCode(request, code)).toBeNull();
+    await viewerContext.close();
+    await hostContext.close();
+});
+
+// The host page can be too busy to act on "nobody left" before "one viewer"
+// arrives. The server dropped the running recording with the old audience, so
+// the new viewer needs a new one although the count reads 1 before and after.
+test('a relay viewer who leaves and comes back while the host page is busy gets a fresh recording', async ({ browser, request }, testInfo) => {
+    const hostContext = await browser.newContext();
+    const viewerContext = await browser.newContext();
+    const hostPage = await hostContext.newPage();
+    const viewerPage = await viewerContext.newPage();
+    await trackHostRecorders(hostPage);
+
+    const code = await startHost(hostPage);
+    await joinAndWatchRelay(viewerPage, code, testInfo);
+    const busy = hostPage.evaluate(() => {
+        const until = performance.now() + 4_000;
+        while (performance.now() < until) { /* busy */ }
+    });
+    await viewerPage.getByRole('button', { name: 'Leave Room' }).click();
+    await viewerPage.getByRole('button', { name: 'Join Room' }).click();
+    await expect.poll(() => viewerPage.getByText('the backup connection is starting').count(), { timeout: 3_000 }).toBe(1);
+    await busy;
+    await expect(viewerPage.getByText(/relay mode active/i)).toBeVisible();
+    await expect.poll(() => videoTime(viewerPage)).toBeGreaterThan(1);
+
+    await viewerPage.getByRole('button', { name: 'Leave Room' }).click();
+    await hostPage.getByRole('button', { name: 'Stop Sharing' }).click();
+    await confirmStopIfPrompted(hostPage);
+    await expect.poll(async () => getRoomByCode(request, code)).toBeNull();
+    await viewerContext.close();
+    await hostContext.close();
+});
+
+// The reloaded host page numbers its recordings from 1 again.
+test('a relay viewer gets the picture back after the host reloads and resumes', async ({ browser, request }, testInfo) => {
+    const hostContext = await browser.newContext();
+    const viewerContext = await browser.newContext();
+    const hostPage = await hostContext.newPage();
+    const viewerPage = await viewerContext.newPage();
+    await installDeterministicDisplayCapture(hostPage);
+    await hostPage.goto('/#host');
+    await hostPage.getByLabel('Allow recovery after reload').check();
+    await hostPage.getByRole('button', { name: 'Start Sharing' }).click();
+    await expect(hostPage.getByText(/Streaming \(/)).toBeVisible();
+    const code = await readRoomCode(hostPage);
+    await joinAndWatchRelay(viewerPage, code, testInfo);
+
+    await hostPage.reload();
+    await hostPage.getByRole('button', { name: 'Resume Sharing' }).click();
+    await expect(hostPage.getByText(/Streaming \(/)).toBeVisible();
+    const resumedAt = await videoTime(viewerPage);
+    await expect.poll(() => videoTime(viewerPage), { timeout: 10_000 }).toBeGreaterThan(resumedAt + 3);
+    await expect(viewerPage.getByRole('alert')).toHaveCount(0);
+
+    await viewerPage.getByRole('button', { name: 'Leave Room' }).click();
+    await hostPage.getByRole('button', { name: 'Stop Sharing' }).click();
+    await confirmStopIfPrompted(hostPage);
+    await expect.poll(async () => getRoomByCode(request, code)).toBeNull();
+    await viewerContext.close();
     await hostContext.close();
 });
 

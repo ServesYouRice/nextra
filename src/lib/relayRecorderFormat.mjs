@@ -93,20 +93,14 @@ export function createRelayRecorderRestartBudget({ now = Date.now, max, windowMs
 }
 
 // What the host does with its relay recorder when something it depends on
-// changed: start one, stop it, restart it, or leave it alone. One recorder runs
-// while relay viewers are there (or may come soon: `prewarm`). It restarts for
-// the first relay viewer, so that viewer starts on fresh data, and for new
-// recording settings. A recorder that is only now started has the new settings
-// already.
-export function decideRelayRecorderAction({
-    relayViewerCount,
-    previousRelayViewerCount,
-    prewarm,
-    running,
-    settingsChanged,
-}) {
-    if (relayViewerCount === 0 && !prewarm) return running ? 'stop' : 'none';
+// changed: start one, stop it, restart it, or leave it alone. The recording is a
+// second full upload, so one runs only while relay viewers are there. It
+// restarts for new recording settings and for a new audience (the last relay
+// viewer left and another came, which the server counts: the count alone can read
+// 1 before and after), because the server dropped the old recording with the old
+// audience. A recorder that is only now started has all that already.
+export function decideRelayRecorderAction({ relayViewerCount, running, settingsChanged }) {
+    if (relayViewerCount === 0) return running ? 'stop' : 'none';
     if (!running) return 'start';
-    const firstViewer = relayViewerCount > 0 && previousRelayViewerCount === 0;
-    return firstViewer || settingsChanged ? 'restart' : 'none';
+    return settingsChanged ? 'restart' : 'none';
 }

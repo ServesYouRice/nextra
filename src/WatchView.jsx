@@ -204,6 +204,8 @@ export default function WatchView({ initialCode = '' }) {
     const mediaSourceRef = useRef(null);
     const sourceBufferRef = useRef(null);
     const userPausedRef = useRef(false);
+    // The attempt whose relay start is on its way, if one is.
+    const [relayStartingId, setRelayStartingId] = useState(null);
     const relayCleanupRef = useRef(null);
     const relaySubscribedRef = useRef(false);
     // The ledger claim of the relay-consume-start whose subscription cleanupPlayback releases.
@@ -648,6 +650,7 @@ export default function WatchView({ initialCode = '' }) {
         attempt = beginPlaybackAttempt(activePlaybackAttemptRef),
     } = {}) => {
         if (!videoRef.current) throw new Error('Video element not found');
+        setRelayStartingId(attempt.id);
 
         let mimeType = 'video/webm;codecs=vp8,opus';
         let initResultData;
@@ -905,8 +908,8 @@ export default function WatchView({ initialCode = '' }) {
                 mediaDebugLog('[Nextra] get-media-init not cached yet, waiting for live media-init...');
             }
 
-            // When the relay recorder is prewarmed (tunnel with no TURN), a
-            // recorder restart happens when we join.  We MUST wait for the live
+            // The first relay viewer is what makes the host start its recorder
+            // (or restart the one it kept for an earlier audience). We MUST wait for the live
             // media-init event before creating the MediaSource — that event
             // flushes stale chunks from the old recorder so the first thing
             // appended to the SourceBuffer is the fresh WebM init segment.
@@ -1021,6 +1024,8 @@ export default function WatchView({ initialCode = '' }) {
                 ownedClaim = null;
             }
             throw attempt.settleFailure(err);
+        } finally {
+            setRelayStartingId((id) => (id === attempt.id ? null : id));
         }
     }, [socket, playVideoElement, isTunnelOrigin, directVideoUnlikely, subscriptionLedger, cleanupPlayback]);
 
@@ -2149,10 +2154,18 @@ export default function WatchView({ initialCode = '' }) {
                                     role={hasProducer && !pictureStarting ? undefined : 'status'}
                                 >
                                     {pictureStarting ? (
-                                        <p className="video-overlay-status watch-state-title">
-                                            <span className="spinner" aria-hidden="true" />
-                                            Starting the picture…
-                                        </p>
+                                        <>
+                                            <p className="video-overlay-status watch-state-title">
+                                                <span className="spinner" aria-hidden="true" />
+                                                Starting the picture…
+                                            </p>
+                                            {relayStartingId !== null && (
+                                                <p className="watch-state-sub">
+                                                    Direct video is not available here, so the backup connection is starting.
+                                                    This can take a few seconds.
+                                                </p>
+                                            )}
+                                        </>
                                     ) : hasProducer ? (
                                         <button
                                             className="btn btn-primary btn-main"

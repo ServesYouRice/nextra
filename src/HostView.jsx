@@ -622,6 +622,9 @@ export default function HostView() {
     const [relayVideoBitsPerSecond, setRelayVideoBitsPerSecond] = useState(45_000_000);
     const [relayMaxChunkSize, setRelayMaxChunkSize] = useState(4 * 1024 * 1024);
     const [relayViewerCount, setRelayViewerCount] = useState(0);
+    // Which relay audience the server counts now: a new number each time the first
+    // relay viewer comes after there was none.
+    const [relayAudience, setRelayAudience] = useState(0);
     const [error, setError] = useState('');
     const [preflightWarnings, setPreflightWarnings] = useState([]);
     const [diagnosticDownloading, setDiagnosticDownloading] = useState(false);
@@ -706,7 +709,6 @@ export default function HostView() {
     const isSharingRef = useRef(false);
     const releaseNavGuardRef = useRef(null);
     const hostUnmountTimerRef = useRef(null);
-    const prevRelayViewerCountRef = useRef(0);
     const relayGenerationRef = useRef(0);
     const relayRestartBudgetRef = useRef(null);
     if (relayRestartBudgetRef.current === null) {
@@ -752,9 +754,6 @@ export default function HostView() {
         Math.min(relayFlushIntervalMs, Math.floor(relayFlushThresholdMs / 2)),
     );
     const obsAv1Mode = ingestMode === 'obs' && obsTryAv1;
-    const hasRemoteShareLink = !!shareBaseUrl && !isLikelyLocalOrigin(shareBaseUrl);
-    const effectiveTurnAvailability = obsAv1Mode ? roomHasTurnServer : hasTurnServer;
-    const shouldPrewarmRelay = ingestMode !== 'obs' && hasRemoteShareLink && !effectiveTurnAvailability;
     const byokTurnSessionHint = 'Keeps TURN credentials in session storage so they survive reloads and are cleared when the tab or window closes.';
     const resumeModeLockHint = 'Locked while the recovered room waits for Resume Sharing: it keeps the ingest mode it was created with.';
     const buildWhipBroadcastUrl = useCallback((code) => buildWhipUrl(code, {
@@ -1648,16 +1647,16 @@ export default function HostView() {
     }, [socket, roomCode]);
 
     useEffect(() => {
-        if (!isSharing) return undefined;
-
-        const onRelayDemandChanged = ({ count } = {}) => {
-            const nextCount = Math.max(0, Number(count) || 0);
-            setRelayViewerCount(nextCount);
+        // Also before isSharing: a waiting viewer can ask for the relay as soon as
+        // the host's video exists, while the start is still finishing.
+        const onRelayDemandChanged = ({ count, audience } = {}) => {
+            setRelayViewerCount(Math.max(0, Number(count) || 0));
+            setRelayAudience(Number(audience) || 0);
         };
 
         socket.on('relay-demand-changed', onRelayDemandChanged);
         return () => socket.off('relay-demand-changed', onRelayDemandChanged);
-    }, [socket, isSharing]);
+    }, [socket]);
 
     // Drop fast on congestion; the recorder restarts at the new bitrate through
     // the parameter-change effect below.
@@ -1732,7 +1731,8 @@ export default function HostView() {
         void applyQualityProfileToLiveStream(qualityProfile, frameRate);
     }, [isSharing, qualityProfile, frameRate, applyQualityProfileToLiveStream]);
 
-    // Keep one recorder generation alive while relay is needed. The server caches
+    // Record for the relay only while a relay viewer is there, and keep that one
+    // recorder generation alive for all of them. The server caches
     // initialization/media for late joiners, so viewer churn does not restart the
     // encoder or disrupt viewers already watching. A recorder that errors or stops
     // by itself bumps relayRecorderRestartToken, which runs this effect again with
@@ -1740,24 +1740,19 @@ export default function HostView() {
     // fps, flush interval, bitrate, format) restart a running recorder once.
     useEffect(() => {
         if (!isSharing) {
-            prevRelayViewerCountRef.current = 0;
             relayRestartBudgetRef.current.reset();
             clearTimeout(relayRestartTimerRef.current);
             relayRestartTimerRef.current = null;
             return;
         }
 
-        const previousRelayViewerCount = prevRelayViewerCountRef.current;
-        prevRelayViewerCountRef.current = relayViewerCount;
         // startRelayRecorder is a new function whenever a setting it records with changes.
-        const settings = [qualityProfile, frameRate, startRelayRecorder];
+        const settings = [qualityProfile, frameRate, startRelayRecorder, relayAudience];
         const settingsChanged = settings.some((value, i) => value !== relayRecorderSettingsRef.current[i]);
         relayRecorderSettingsRef.current = settings;
 
         const action = decideRelayRecorderAction({
             relayViewerCount,
-            previousRelayViewerCount,
-            prewarm: shouldPrewarmRelay,
             running: !!mediaRecorderRef.current,
             settingsChanged,
         });
@@ -1766,7 +1761,7 @@ export default function HostView() {
     }, [
         isSharing,
         relayViewerCount,
-        shouldPrewarmRelay,
+        relayAudience,
         relayRecorderRestartToken,
         qualityProfile,
         frameRate,
@@ -1954,6 +1949,9 @@ export default function HostView() {
             setRoomHasTurnServer(!!createdRoomHasTurnServer);
             resumeRoomRef.current = null;
             setResumePending(false);
+            // Not at the end of the start: relay viewers of this room count from now
+            // on, and a resumed room can have some already.
+            if (!resumedRoom) setRelayViewerCount(0);
 
             phase = START_PHASES.MEDIA;
             if (ingestMode !== 'obs') {
@@ -2034,7 +2032,6 @@ export default function HostView() {
                 }
             }
 
-            setRelayViewerCount(0);
             setIsSharing(true);
             setStatus('streaming');
 

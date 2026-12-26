@@ -398,7 +398,7 @@ test('real server composition enforces HTTP and Socket.IO operational contracts'
     const firstInit = waitForSocketEvent(viewer, 'media-init', ({ generation }) => generation === 1);
     const firstChunk = waitForSocketEvent(viewer, 'media-chunk', ({ generation }) => generation === 1);
     assert.equal((await socketRequest(viewer, 'relay-consume-start')).success, true);
-    await firstDemand;
+    const { audience: firstAudience } = await firstDemand;
     socket.emit('media-init', { mimeType: 'video/webm;codecs=vp8', generation: 1 });
     socket.emit('media-chunk', { generation: 1, chunk: Buffer.from([1, 2, 3]) });
     assert.deepEqual(await firstInit, { mimeType: 'video/webm;codecs=vp8', generation: 1 });
@@ -411,21 +411,23 @@ test('real server composition enforces HTTP and Socket.IO operational contracts'
     assert.equal((await socketRequest(viewer, 'relay-consume-stop')).success, true);
     await firstStop;
 
-    // Simulate an idle prewarmed recorder. Zero-to-one clears this selection;
+    // Simulate a recorder that runs with no audience. Zero-to-one clears this selection;
     // listeners are already present before the start request, and only the new
     // generation may cross the server boundary.
     socket.emit('media-init', { mimeType: 'video/webm;codecs=vp8', generation: 2 });
     socket.emit('media-chunk', { generation: 2, chunk: Buffer.from([4, 5, 6]) });
-    const prewarmedMedia = await socketRequest(socket, 'get-media-init');
-    assert.equal(prewarmedMedia.success, true);
-    assert.deepEqual(prewarmedMedia.init, { mimeType: 'video/webm;codecs=vp8', generation: 2 });
-    assert.deepEqual(Buffer.from(prewarmedMedia.initChunk), Buffer.from([4, 5, 6]));
+    const idleMedia = await socketRequest(socket, 'get-media-init');
+    assert.equal(idleMedia.success, true);
+    assert.deepEqual(idleMedia.init, { mimeType: 'video/webm;codecs=vp8', generation: 2 });
+    assert.deepEqual(Buffer.from(idleMedia.initChunk), Buffer.from([4, 5, 6]));
     const receivedGenerations = [];
     const onRelayChunk = ({ generation }) => receivedGenerations.push(generation);
     viewer.on('media-chunk', onRelayChunk);
     const secondDemand = waitForSocketEvent(socket, 'relay-demand-changed', ({ count }) => count === 1);
     assert.equal((await socketRequest(viewer, 'relay-consume-start')).success, true);
-    await secondDemand;
+    // The same count of 1, and still a new audience: the host page restarts its
+    // recorder even if it never saw the count of 0 in between.
+    assert.equal((await secondDemand).audience, firstAudience + 1);
     const freshChunk = waitForSocketEvent(viewer, 'media-chunk', ({ generation }) => generation === 3);
     socket.emit('media-chunk', { generation: 2, chunk: Buffer.from([7]) });
     socket.emit('media-init', { mimeType: 'video/webm;codecs=vp8', generation: 3 });

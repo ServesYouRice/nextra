@@ -145,8 +145,6 @@ test('the relay recorder is started once, and restarted once when something chan
     const { decideRelayRecorderAction } = await relayRecorderFormatModule;
     const decide = (over) => decideRelayRecorderAction({
         relayViewerCount: 1,
-        previousRelayViewerCount: 1,
-        prewarm: false,
         running: true,
         settingsChanged: false,
         ...over,
@@ -157,12 +155,10 @@ test('the relay recorder is started once, and restarted once when something chan
     // The MP4 recorder failed: none runs, and the format changed. One start.
     assert.equal(decide({ running: false, settingsChanged: true }), 'start');
     assert.equal(decide({ running: false }), 'start');
-    // The first viewer of a prewarmed recorder starts on fresh data; the second does not restart it.
-    assert.equal(decide({ previousRelayViewerCount: 0, prewarm: true }), 'restart');
+    // The second viewer does not restart it.
     assert.equal(decide({ relayViewerCount: 2 }), 'none');
-    // Nobody left.
+    // Nobody there: nothing records, whatever changes.
     assert.equal(decide({ relayViewerCount: 0 }), 'stop');
     assert.equal(decide({ relayViewerCount: 0, running: false }), 'none');
-    assert.equal(decide({ relayViewerCount: 0, prewarm: true }), 'none');
-    assert.equal(decide({ relayViewerCount: 0, prewarm: true, running: false }), 'start');
+    assert.equal(decide({ relayViewerCount: 0, running: false, settingsChanged: true }), 'none');
 });
