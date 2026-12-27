@@ -493,3 +493,29 @@ for (const { width, height } of [{ width: 1440, height: 900 }, { width: 1280, he
         expect(body.scrollHeight, `${label}: rows scroll ${body.scrollHeight} > ${body.clientHeight}`).toBeLessThanOrEqual(body.clientHeight + 1);
     });
 }
+
+for (const { width, fontSize } of [{ width: 1440, fontSize: 32 }, { width: 360, fontSize: 24 }, { width: 320, fontSize: 32 }]) {
+    test(`with a ${fontSize}px browser font at ${width}px wide no segmented control cuts off a label`, async ({ page }) => {
+        await page.setViewportSize({ width, height: 900 });
+        await openHost(page);
+        // What the browser's own font size setting does to every rem.
+        await page.evaluate((px) => { document.documentElement.style.fontSize = `${px}px`; }, fontSize);
+        for (const obsMode of [false, true]) {
+            if (obsMode) await page.locator('#obsMode').check();
+            const cut = await page.locator('.host-settings-panel .mode-toggle').evaluateAll((groups) => groups
+                .filter((group) => group.getClientRects().length > 0)
+                .flatMap((group) => {
+                    const box = group.getBoundingClientRect();
+                    return [...group.querySelectorAll('button')].filter((button) => {
+                        const label = document.createRange();
+                        label.selectNodeContents(button);
+                        const text = label.getBoundingClientRect();
+                        const cell = button.getBoundingClientRect();
+                        return text.left < cell.left - 0.5 || text.right > cell.right + 0.5
+                            || cell.right > box.right + 0.5 || cell.bottom > box.bottom + 0.5;
+                    }).map((button) => `${group.getAttribute('aria-label')}: ${button.textContent}`);
+                }));
+            expect(cut, `OBS ${obsMode ? 'on' : 'off'}`).toEqual([]);
+        }
+    });
+}

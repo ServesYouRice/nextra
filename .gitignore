@@ -59,7 +59,3 @@ cloudflared
 # Local scratch and the maintainer's local hosting notes stay out of git.
 /testing/
 /implementation/
-
-# arbitra's open follow-ups are tracked. Keep this last so no rule above hides them.
-!.arbitra/
-!.arbitra/**

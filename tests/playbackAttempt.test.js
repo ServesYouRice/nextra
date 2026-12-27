@@ -306,6 +306,75 @@ test('withDeadline leaves a newer owner alone when the attempt it guards was rep
     assert.deepEqual(released, ['guarded-transport']);
 });
 
+test('a recovery whose starts all hang ends in an error within its one deadline, the relay included', async () => {
+    const { recoverPlayback, PlaybackDeadlineError, RECOVERY_WEBRTC_MS, PLAYBACK_DEADLINE_MS } = await loadModule();
+    assert.ok(RECOVERY_WEBRTC_MS < PLAYBACK_DEADLINE_MS, 'the relay gets a share of the time');
+    const attemptRef = { current: 0 };
+    const events = [];
+    const hang = (name) => (attempt) => {
+        events.push(name);
+        attempt.own(() => events.push(`${name} released`));
+        return new Promise(() => { });
+    };
+    const startedAt = performance.now();
+    const error = await recoverPlayback(attemptRef, {
+        startWebRtc: hang('webrtc'),
+        startRelay: hang('relay'),
+        onWebRtcFailed: (err) => events.push(err instanceof PlaybackDeadlineError ? 'webrtc timed out' : err),
+        isSessionCurrent: () => true,
+        totalMs: 120,
+        webRtcMs: 40,
+    }).catch((err) => err);
+    const took = performance.now() - startedAt;
+    assert.ok(error instanceof PlaybackDeadlineError);
+    assert.ok(took >= 110 && took < 1000, `took ${took} ms`);
+    assert.deepEqual(events, ['webrtc', 'webrtc released', 'webrtc timed out', 'relay', 'relay released']);
+});
+
+test('the relay of a recovery gets what is left of the time, and the whole of it when WebRTC is not tried', async () => {
+    const { recoverPlayback, PlaybackDeadlineError } = await loadModule();
+    // The clock says that WebRTC took all of the time before it failed.
+    let clock = 0;
+    const late = await recoverPlayback({ current: 0 }, {
+        startWebRtc: async () => { clock = 40_000; throw new Error('ICE could not connect'); },
+        startRelay: () => new Promise(() => { }),
+        onWebRtcFailed: () => { },
+        isSessionCurrent: () => true,
+        now: () => clock,
+    }).catch((err) => err);
+    assert.ok(late instanceof PlaybackDeadlineError);
+
+    let relayStarts = 0;
+    await recoverPlayback({ current: 0 }, {
+        startWebRtc: null,
+        startRelay: async () => { relayStarts += 1; },
+        onWebRtcFailed: () => assert.fail('WebRTC was not tried'),
+        isSessionCurrent: () => true,
+    });
+    assert.equal(relayStarts, 1);
+});
+
+test('a recovery tries the relay only after a WebRTC failure that is still its own, in a room that has a relay', async () => {
+    const { recoverPlayback, SupersededAttemptError } = await loadModule();
+    const run = async ({ failure, hasRelay = true, sessionCurrent = true }) => {
+        let relayStarts = 0;
+        const error = await recoverPlayback({ current: 0 }, {
+            startWebRtc: async () => { if (failure) throw failure; },
+            startRelay: hasRelay ? async () => { relayStarts += 1; } : null,
+            onWebRtcFailed: () => { },
+            isSessionCurrent: () => sessionCurrent,
+        }).then(() => null, (err) => err);
+        return { error, relayStarts };
+    };
+    const failure = new Error('ICE could not connect');
+    const superseded = new SupersededAttemptError();
+    assert.deepEqual(await run({ failure: null }), { error: null, relayStarts: 0 });
+    assert.deepEqual(await run({ failure }), { error: null, relayStarts: 1 });
+    assert.deepEqual(await run({ failure, hasRelay: false }), { error: failure, relayStarts: 0 });
+    assert.deepEqual(await run({ failure, sessionCurrent: false }), { error: failure, relayStarts: 0 });
+    assert.deepEqual(await run({ failure: superseded }), { error: superseded, relayStarts: 0 });
+});
+
 // A mediasoup-client transport as far as the ICE wait uses it.
 function fakeTransport(connectionState = 'new') {
     const emitter = new EventEmitter();
@@ -395,11 +464,14 @@ test('WatchView starts WebRTC playback without waiting on video.play() before th
     const consume = source.indexOf('const consumeProducer');
     const iceWait = source.indexOf('await waitForTransportConnected(');
     assert.ok(consume > 0 && iceWait > consume, 'the ICE wait is a timed wait of its own');
-    // handleWatch has its own 40 s timer; every other caller runs under withDeadline.
+    // handleWatch has its own 40 s timer; every other caller runs under withDeadline,
+    // the two recovery paths through recoverPlayback.
     const calls = source.match(/startMediasoupPlayback\(\{[^}]*\}\)/g) ?? [];
     assert.equal(calls.length, 3, 'Try WebRTC and the two recovery paths');
     for (const call of calls) {
         assert.match(call, /attempt/, `${call.replace(/\s+/g, ' ')} runs as the attempt withDeadline began`);
     }
-    assert.equal((source.match(/withDeadline\(activePlaybackAttemptRef/g) ?? []).length, 3);
+    assert.equal((source.match(/withDeadline\(activePlaybackAttemptRef/g) ?? []).length, 1);
+    assert.equal((source.match(/recoverPlayback\(activePlaybackAttemptRef/g) ?? []).length, 2);
+    assert.equal((source.match(/startRelayPlayback\(\{ attempt \}\)/g) ?? []).length, 2);
 });

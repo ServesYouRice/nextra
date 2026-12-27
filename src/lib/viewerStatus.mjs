@@ -22,13 +22,15 @@ const WEBRTC_QUALITY = {
  *   fallbackState?: string|null,
  *   quality?: string|null,
  *   pictureInterrupted?: boolean,
+ *   pictureShown?: boolean,
  * }} state
  * @returns {ViewerStatus|null}
  */
-export function describeViewerStatus({ watching, playbackMode, fallbackMode, fallbackState, quality, pictureInterrupted }) {
+export function describeViewerStatus({ watching, playbackMode, fallbackMode, fallbackState, quality, pictureInterrupted, pictureShown = true }) {
     if (!watching && !fallbackMode) return null;
     if (pictureInterrupted) return { label: 'Reconnecting', tone: 'warn' };
     if (fallbackMode && fallbackState !== 'playing') return { label: 'Connecting', tone: 'info' };
     if (fallbackMode || playbackMode === 'relay') return { label: 'Backup connection', tone: 'info' };
+    if (!pictureShown) return { label: 'Connecting', tone: 'info' };
     return (quality && WEBRTC_QUALITY[quality]) || { label: 'Connected', tone: 'ok' };
 }

@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { readFile } from 'node:fs/promises';
 
 // Widths the README support table claims: small phone, common phone, tablet
 // breakpoint, small laptop, laptop/desktop tiers, and wide desktop.
@@ -141,6 +142,20 @@ test('Host downloads an allowlisted diagnostics JSON file', async ({ page }) => 
 
     expect(download.suggestedFilename()).toMatch(/^nextra-diagnostics-.*\.json$/);
     await expect(page.locator('.host-diagnostics [role="status"]')).toContainText('Downloaded nextra-diagnostics-');
+
+    // The file arrives whole, and holds the parts the page promises and no others.
+    expect(await download.failure()).toBeNull();
+    const text = await readFile(await download.path(), 'utf8');
+    const bundle = JSON.parse(text);
+    expect(Object.keys(bundle).sort()).toEqual([
+        'app', 'clientRuntime', 'configuration', 'errors', 'generatedAt', 'readiness', 'runtime', 'schemaVersion', 'topology',
+    ]);
+    expect(bundle.schemaVersion).toBe(1);
+    expect(bundle.app.version).toMatch(/^\d+\.\d+\.\d+$/);
+    expect(bundle.configuration).toMatchObject({ ingestMode: 'browser', whipEnabled: false, whepEnabled: false });
+    expect(bundle.readiness.status).toBe('ready');
+    // Nothing in it names where the page was opened.
+    expect(text).not.toContain(new URL(page.url()).host);
 });
 
 // Blocked site data, and sandboxed iframes without allow-same-origin, make reading

@@ -122,7 +122,10 @@ async function runStart({
 }) {
     const escalations = [];
     const attempt = createStartAttempt(guard, {
-        emitHostStopped: () => socket.emit('host-stopped', owner),
+        emitHostStopped: (room) => {
+            state.stoppedRoom = room;
+            socket.emit('host-stopped', owner);
+        },
         stopObsOutput: () => socket.emit('obs-stop', owner),
         escalate: (message) => escalations.push(message),
     });
@@ -198,6 +201,8 @@ test('a stopped start whose create-room ack arrives with no successor removes it
         'A:room settled',
     ]);
     assert.equal(socket.server.room, null, 'the late room is removed');
+    assert.equal(a.stoppedRoom?.code, 'ROOM1', 'the stop names the room it is for');
+    assert.equal(a.stoppedRoom?.hostToken, 'token-ROOM1');
     assert.deepEqual(socket.server.destroyed, ['ROOM1']);
     assert.deepEqual(a.stream.getTracks().map((track) => track.readyState), ['ended', 'ended']);
     assert.equal(a.transport, undefined, 'no transport is created for the stale start');

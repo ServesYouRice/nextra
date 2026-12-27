@@ -25,6 +25,10 @@ const TEST_STREAM_POLL_INTERVAL_MS = 100;
 const TEST_STREAM_START_POLL_ATTEMPTS = 60;
 const TEST_STREAM_STOP_POLL_ATTEMPTS = 40;
 const TEST_STREAM_RETRY_DELAY_MS = 300;
+// How often a setup asks for the stream status before it gives up: OBS refuses
+// the question while its output is not ready, which passes.
+const FIRST_STATUS_ATTEMPTS = 4;
+const FIRST_STATUS_INTERVAL_MS = 250;
 // OBS needs a moment to finish resetting its video pipeline after the video
 // settings change; starting the encoder before then can crash OBS.
 const VIDEO_SETTLE_MS = 1200;
@@ -341,16 +345,39 @@ async function waitForStreamInactive(sendRequest, {
  * that ended), and one OBS reports up without saying whether it is retrying.
  * Starting either again would put what OBS shows on the wire to a target that
  * may not answer, and a retry sets the encoder up once more (see
- * releaseStaleEncoder); left stopped, it is one click in OBS. A status that
- * cannot be read at all is taken as no stream, and nothing is stopped.
+ * releaseStaleEncoder); left stopped, it is one click in OBS.
  *
+ * A status OBS refuses to give is asked for again, and one it never gives ends
+ * the setup before anything changed (`ok` is false): the test stream that
+ * follows would otherwise stop a live stream nobody knew about.
+ *
+ * A StopStream that OBS does not answer in time may still have stopped the
+ * stream, so the status decides. Confirmed down, the stop counts as any other,
+ * and `journalRestart` records that a failed setup starts a live stream again.
+ * Otherwise the setup ends, and the message says what is not known.
+ *
+ * @param {Function} sendRequest
+ * @param {Function} stopUnjournaled
+ * @param {object} [options]
+ * @param {() => void} [options.journalRestart]
  * @returns {Promise<{ stopped: boolean, ok: boolean, wasLive?: boolean, retrying?: boolean, message?: string }>}
  *   `wasLive`: the stream was live and is journaled to be started again.
- *   `retrying`: OBS said the stream was retrying.
+ *   `retrying`: OBS said the stream was retrying. `message`: why `ok` is false.
  */
-async function stopActiveStream(sendRequest, stopUnjournaled) {
-    const status = await getStreamStatus(sendRequest);
-    if (!status?.outputActive && !status?.outputReconnecting) {
+async function stopActiveStream(sendRequest, stopUnjournaled, { journalRestart = () => {} } = {}) {
+    let status = await getStreamStatus(sendRequest);
+    for (let attempt = 1; !status && attempt < FIRST_STATUS_ATTEMPTS; attempt += 1) {
+        await delay(FIRST_STATUS_INTERVAL_MS);
+        status = await getStreamStatus(sendRequest);
+    }
+    if (!status) {
+        return {
+            stopped: false,
+            ok: false,
+            message: 'OBS did not say whether it is streaming, so nothing was changed in it. Try again, or restart OBS.',
+        };
+    }
+    if (!status.outputActive && !status.outputReconnecting) {
         return { stopped: false, ok: true, wasLive: false };
     }
     // A stream that was really running hands its encoder back when it stops;
@@ -359,12 +386,34 @@ async function stopActiveStream(sendRequest, stopUnjournaled) {
     const wasLive = status.outputActive === true && status.outputReconnecting === false;
     const retrying = status.outputReconnecting === true;
 
-    const stopResponse = await (wasLive ? sendRequest : stopUnjournaled)('StopStream');
+    const couldNotStop = 'OBS is still streaming to a previous target and could not be stopped:';
+    let stopResponse;
+    try {
+        stopResponse = await (wasLive ? sendRequest : stopUnjournaled)('StopStream');
+    } catch (error) {
+        const reason = error instanceof Error ? error.message : String(error);
+        // A request that fails here ends the wait: OBS does not answer at all.
+        const { inactive, statusKnown } = await waitForStreamInactive(sendRequest, {
+            failClosed: true,
+            throwOnRequestError: true,
+        }).catch(() => ({ inactive: false, statusKnown: false }));
+        if (inactive) {
+            if (wasLive) journalRestart();
+            return { stopped: true, ok: true, wasLive, retrying };
+        }
+        return {
+            stopped: false,
+            ok: false,
+            message: statusKnown
+                ? `${couldNotStop} ${reason} OBS may still carry out the stop.`
+                : `${reason} Whether the stream OBS was running stopped is not known: check it in OBS.`,
+        };
+    }
     if (stopResponse.requestStatus?.result !== true) {
         return {
             stopped: false,
             ok: false,
-            message: stopResponse.requestStatus?.comment || 'unknown error',
+            message: `${couldNotStop} ${stopResponse.requestStatus?.comment || 'unknown error'}`,
         };
     }
 
@@ -378,7 +427,7 @@ async function stopActiveStream(sendRequest, stopUnjournaled) {
         ok: false,
         wasLive,
         retrying,
-        message: 'OBS did not stop the previous stream in time.',
+        message: `${couldNotStop} OBS did not stop the previous stream in time.`,
     };
 }
 
@@ -1036,12 +1085,11 @@ export async function configureObsStream({ whipUrl, bearerToken, password = '', 
         // "active" as far as OBS is concerned, so this is the common case on
         // the second Start sharing rather than a rare one. Only the stop of a
         // live stream is journaled; a rollback leaves any other one stopped.
-        const stopResult = await stopActiveStream(sendRequest, housekeepingRequest);
+        const stopResult = await stopActiveStream(sendRequest, housekeepingRequest, {
+            journalRestart: () => { transaction.hold({ requestType: 'StartStream' }); },
+        });
         if (!stopResult.ok) {
-            await finish({
-                success: false,
-                message: `OBS is still streaming to a previous target and could not be stopped: ${stopResult.message}`,
-            });
+            await finish({ success: false, message: stopResult.message });
             return;
         }
         if (stopResult.stopped) {
@@ -1449,15 +1497,35 @@ export async function stopObsThroughChannel(channel, stopFresh) {
 }
 
 /**
- * Stop OBS streaming via obs-websocket v5.
+ * Stop OBS streaming via obs-websocket v5. A stop OBS does not answer is sent
+ * once more, which harms nothing if the first one was carried out. When that
+ * one gets no answer either the result has `unconfirmed: true`: OBS is running
+ * and may still be sending what it shows, so the host has to be told.
+ *
+ * @param {object} [opts]
+ * @param {string} [opts.password]
+ * @param {object} [opts.connectionOptions] - timeouts and socket class for tests.
+ * @returns {Promise<{ success: boolean, message: string, unconfirmed?: boolean }>}
  */
-export async function stopObsStream({ password = '' } = {}) {
+export async function stopObsStream({ password = '', connectionOptions = undefined } = {}) {
     return withObsConnection(password, async (sendRequest, done) => {
-        const result = await sendRequest('StopStream');
-        if (result.requestStatus?.result === true) {
-            done({ success: true, message: 'OBS streaming stopped.' });
-        } else {
-            done({ success: true, message: 'OBS was not streaming.' });
+        for (let attempt = 0; attempt < 2; attempt += 1) {
+            let result;
+            try {
+                result = await sendRequest('StopStream');
+            } catch {
+                continue;
+            }
+            done({
+                success: true,
+                message: result.requestStatus?.result === true ? 'OBS streaming stopped.' : 'OBS was not streaming.',
+            });
+            return;
         }
-    });
+        done({
+            success: false,
+            unconfirmed: true,
+            message: 'OBS did not confirm that it stopped streaming. Check OBS, and press Stop Streaming there if it still runs.',
+        });
+    }, connectionOptions);
 }

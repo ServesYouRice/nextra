@@ -944,15 +944,23 @@ test('VAL-094: failures beyond the recovery budget end in exactly one error', { 
     assert.deepEqual(brokenBuffers.map((broken) => broken.calls), [1, 1, 1, 1]);
 });
 
-test('VAL-094: media appended after a recovery ends the failure episode and renews the budget', { concurrency: false }, async (t) => {
+// Lets `ticks` live-sync ticks pass with the playhead moving as in playback.
+function playFor(t, video, ticks) {
+    for (let i = 0; i < ticks; i += 1) {
+        t.mock.timers.tick(250);
+        video.currentTime += 0.1;
+    }
+}
+
+test('VAL-094: playback after a recovery ends the failure episode and renews the budget', { concurrency: false }, async (t) => {
     installMediaSource(t);
     t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
     captureConsole(t);
     const context = await startHeldPlaying(t);
-    const { player, socket, errors } = context;
+    const { player, socket, video, errors } = context;
 
-    // Four failures, each followed by a recovery in which media went in again:
-    // four separate episodes, none of which used up the budget.
+    // Four failures, each followed by a recovery that plays again: four separate
+    // episodes, none of which used up the budget.
     let { sourceBuffer } = context;
     let sequence = 1;
     for (let failure = 1; failure <= 4; failure += 1) {
@@ -965,9 +973,33 @@ test('VAL-094: media appended after a recovery ends the failure episode and rene
         sendFragment(socket, 1, sequence);
         await flushTasks();
         assert.equal(sourceBuffer.appended.length, 2, `media went in after recovery ${failure}`);
+        playFor(t, video, 6);
     }
     assert.deepEqual(errors, []);
     assert.notEqual(player.getState().state, 'error');
+});
+
+test('a stream the browser takes but cannot decode ends in one error, not in endless rebuilds', { concurrency: false }, async (t) => {
+    installMediaSource(t);
+    t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'] });
+    captureConsole(t);
+    const { player, socket, video, errors } = await startHeldPlaying(t);
+
+    // Every SourceBuffer takes its media, and then the decoder rejects it.
+    for (let failure = 1; failure <= 4; failure += 1) {
+        // The kick at a stuck playhead moves it once; that is no playback.
+        t.mock.timers.tick(12 * 250);
+        video.dispatch('error');
+        if (failure === 4) break;
+        assert.deepEqual(errors, [], `failure ${failure} is recovered`);
+        const { sourceBuffer } = await answerRecovery(socket, 1);
+        sendFragment(socket, 1, failure + 1);
+        await flushTasks();
+        assert.equal(sourceBuffer.appended.length, 2, 'the rebuilt SourceBuffer took media');
+    }
+    assert.deepEqual(errors, ['Video element error']);
+    assert.equal(player.getState().state, 'error');
+    assert.equal(socket.pending('get-media-init').length, 4, 'the first request and three recoveries');
 });
 
 test('VAL-094: a MediaSource that closes under the player is recovered, and a closed one the player let go of is not', { concurrency: false }, async (t) => {
@@ -1129,6 +1161,43 @@ test('VAL-095: a paused picture stays where the viewer stopped it, and play jump
     t.mock.timers.tick(250);
     assert.equal(video.currentTime, 7.5);
     assert.equal(plays.count, 0, 'the viewer resumed it, the player did not');
+});
+
+test('a long pause keeps the picture and the last seconds, and throws away what is between them', { concurrency: false }, async (t) => {
+    installMediaSource(t);
+    t.mock.timers.enable({ apis: ['setInterval', 'setTimeout', 'Date'] });
+    const { socket, video, sourceBuffer } = await startPlaying(t);
+    assert.equal(video.currentTime, 1.5);
+    let sequence = 1;
+    const receive = async (ranges) => {
+        sourceBuffer.buffered = timeRanges(ranges);
+        sequence += 1;
+        socket.serverEmit('media-chunk', { generation: 1, sequence, keyframeStart: true, chunk: Uint8Array.of(5) });
+        await flushTasks();
+    };
+
+    // Playing: a lot of media ahead is not this rule's business.
+    await receive([[0, 60]]);
+    assert.deepEqual(sourceBuffer.removed, []);
+
+    viewerPauses(video);
+    await receive([[0, 17]]);
+    assert.deepEqual(sourceBuffer.removed, [], 'a short pause removes nothing');
+    await receive([[0, 18]]);
+    assert.deepEqual(sourceBuffer.removed, [{ start: 2.5, end: 8 }]);
+
+    // The next step begins where the live part now begins.
+    await receive([[0, 2.5], [8, 22]]);
+    assert.equal(sourceBuffer.removed.length, 1);
+    await receive([[0, 2.5], [8, 23]]);
+    assert.deepEqual(sourceBuffer.removed[1], { start: 8, end: 13 });
+    assert.equal(video.currentTime, 1.5, 'the paused picture does not move');
+
+    // Playing again goes to the live end, across the gap.
+    sourceBuffer.buffered = timeRanges([[0, 2.5], [13, 23]]);
+    viewerPlays(video);
+    t.mock.timers.tick(250);
+    assert.equal(video.currentTime, 22.5);
 });
 
 test('VAL-095: a paused element without a pause event is a stall or a refused start, and is resumed', { concurrency: false }, async (t) => {

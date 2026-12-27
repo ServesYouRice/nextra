@@ -190,7 +190,7 @@ Use OBS Studio instead of browser screen capture for higher quality, custom scen
 | **OBS AV1 + BYOK TURN** | Capable GPUs and browsers, lowest-latency OBS playback | No | Required |
 
 - H.264 rooms can still use direct WebRTC when it works, and viewers can switch into relay mode when needed.
-- Relay playback starts a fresh recorder generation when its audience changes from zero to one, so late viewers receive current initialization data and a decodable frame without restarting viewers already connected.
+- The host's browser records and uploads the relay copy only while a relay viewer is there: it starts with the first one and stops after the last one. Each start is a fresh recording, so late viewers receive current initialization data and a decodable frame without restarting viewers already connected.
 - AV1 rooms are WebRTC-only. Every viewer's loaded WebRTC receive RTP capabilities must include `video/AV1`, and the server must expose a reachable media plane (`PUBLIC_IP` plus non-loopback `RTC_LISTEN_IP`). MP4/MSE support does not prove WebRTC AV1 support. A generic external TURN service does not make a loopback-only mediasoup listener public.
 - Room-scoped TURN credentials override any global TURN setting for that room only and are cleared when the room ends.
 
@@ -257,15 +257,16 @@ Manual WHIP setup is mainly for the H.264 path. AV1 rooms still require OBS auto
 | **Relay** | MP4 (or WebM) over the page's Socket.IO connection, played with Media Source Extensions | Public-link viewers without TURN, H.264 OBS rooms, or manual fallback |
 | **WHEP** | Standards-based WebRTC egress | Optional external-player playback when `WHEP_ENABLED=true` |
 
-- Cloudflare quick tunnels do not carry UDP. Without TURN, public viewers prefer relay when relay is allowed.
+- A viewer starts with WebRTC when they can reach the server's video ports, and with the relay when they cannot. The server decides by its settings: with `PUBLIC_IP` set (and a non-loopback `RTC_LISTEN_IP`) it takes the ports for open, also when the viewer came through a tunnel. So set `PUBLIC_IP` only once `RTC_MIN_PORT` to `RTC_MAX_PORT` are open to the internet; otherwise public viewers wait 8 seconds before the relay starts.
+- Cloudflare quick tunnels do not carry UDP. Without open video ports or TURN, public viewers prefer relay when relay is allowed.
 - AV1 OBS rooms disable relay entirely. If TURN is missing or the browser cannot play AV1, those viewers will fail instead of falling back.
 - Only H.264 OBS rooms expose the **Switch to Relay Mode** button.
-- For browser capture, the host's browser records the relay itself: H.264 MP4 with AAC audio on Chrome, Edge, and Brave, or WebM/VP8 on browsers that cannot record MP4. Only the MP4 relay plays on iPhones and iPads. OBS H.264 rooms use the server's FFmpeg relay instead.
+- For browser capture, the host's browser records the relay itself, only while someone watches through it: H.264 MP4 with AAC audio on Chrome, Edge, and Brave, or WebM/VP8 on browsers that cannot record MP4. Only the MP4 relay plays on iPhones and iPads. OBS H.264 rooms use the server's FFmpeg relay instead.
 - The relay player plays a short cushion behind the newest data (half a second to start with) and holds it by playing very slightly faster or slower. A stall makes the cushion a little larger; quiet playback shrinks it again. While the server tests the link for a higher bitrate the player holds a little more in reserve, so the switch that follows plays through.
 - OBS H.264 rooms run the relay on the server, through FFmpeg, in 50 ms pieces, so the relay itself adds well under a second of delay. On a connection that carries the bitrate OBS sends, the relay passes the OBS stream through unchanged: nothing is lost to a second encode. That needs OBS to be running on the settings Nextra wrote (a keyframe every second, no B-frames). Otherwise, and whenever the connection calls for a lower bitrate, FFmpeg re-encodes the stream with a keyframe every second. The player acknowledges each piece, which tells the server how long the stream really takes to arrive, whatever buffers lie in between. A viewer who joins starts at the latest keyframe; one who falls behind skips to the next keyframe. The bitrate follows the connection in three ways. When every relay viewer is a second or more behind and what they received shows the connection carrying less than the stream, the relay drops to 70% of what the connection carried (never below 2.5 Mbps). When viewers are only slightly behind but their queue does not empty for five seconds, it eases down by 10%. And once every viewer has kept up for 30 seconds it tests the link: for four seconds each piece of video is followed by filler (35% extra) that the player discards. If the viewers keep up with that, the bitrate goes up by 20%; if they begin to lag, the filler simply stops and the next test waits twice as long (up to 16 minutes). Bitrate changes happen on a keyframe from OBS, so the picture carries on across them. A new room on the same host starts at the lowered rate for 30 minutes. The OBS room panel shows when the relay has been lowered.
 - The public link carries all its viewers over one connection out of the host. Nextra measures that connection when the link comes up and starts the OBS relay at 70% of it, so the stream fits from the first second, and raises it from there while viewers keep up. On an upload line that loses packets, one connection carries far less than a speed test (which uses many) reports.
 - Each relay viewer gets its own copy of the stream through the host's upload. A viewer on a slow connection skips ahead to the next keyframe instead of being disconnected, without affecting other viewers. If every relay viewer falls behind, the host's upload is the limit: the host lowers the relay bitrate (to 70% per step, never below 2.5 Mbps) and raises it 25% after every 30 quiet seconds. The host status bar shows when the relay has been lowered.
-- A viewer who joins a relay late starts from the most recent keyframe, so joining never restarts the stream for others.
+- A viewer who joins a relay late never restarts the stream for others. In an OBS room, or when the host's browser records MP4, they start from the most recent keyframe. When it records WebM (VP8), they get the recording from its start, and once that is over 24 MB (about 5 to 25 seconds of video) they can no longer join the relay until the recorder starts again.
 - When WHEP is enabled, the host page shows an **External Player (WHEP)** copy link at `/whep/watch/<room-code>` for GStreamer, web-based WHEP players, or custom WebRTC clients.
 
 ---
@@ -316,7 +317,7 @@ Open `http://127.0.0.1:3000/#status` on the host machine to see active rooms, We
 
 The JSON metrics and readiness responses also report `fallbackRelay.nvencProbe`. The probe is warmed in the background during startup; `probing` does not make the service unready because the relay can use libx264 when NVENC is unavailable. For capacity tests, record `/api/metrics` repeatedly and correlate room/viewer topology with `process.cpuUsageMicroseconds`, `process.eventLoopDelayMs`, `mediaWorker.resourceUsage`, memory, relay throughput, and signaling acknowledgement latency measured by the load client. CPU counters are cumulative, so calculate the change between samples over the sample interval.
 
-Sensitive JSON metrics at `/api/metrics` use the operator boundary: loopback and explicitly trusted LAN clients are allowed, while other clients must send `X-Nextra-Operator-Token` or be signed in with the host password (see [Hosting from another computer](#hosting-from-another-computer)). The Prometheus/OpenMetrics endpoint at `/metrics` keeps its separate `METRICS_TOKEN` bearer capability.
+Sensitive JSON metrics at `/api/metrics` use the operator boundary: loopback and explicitly trusted LAN clients are allowed, while other clients must send `X-Nextra-Operator-Token` or be signed in with the host password (see [Hosting from another computer](#hosting-from-another-computer)). The Prometheus/OpenMetrics endpoint at `/metrics` keeps its separate `METRICS_TOKEN` bearer capability. To keep a metrics collector off the app's port, set `METRICS_PORT`: `/metrics` is then served on that port alone, and a firewall or network rule can let the collector reach only it.
 
 ---
 
@@ -360,7 +361,7 @@ Copy `.env.example` to `.env` and edit as needed. Key options:
 |---|---|---|
 | `WHIP_ENABLED` | `true` | Enable WHIP ingest endpoint |
 | `PUBLIC_WHIP_ENABLED` | `false` | Also mount WHIP on the main/public server (under `/whip`, with the same host-token check). A Host page opened over HTTPS on a public address then gives OBS that address instead of the loopback one, so a host on another computer can stream from OBS. The dedicated loopback endpoint stays available either way |
-| `PUBLIC_WHIP_RATE_LIMIT_MAX` | `5` | Public WHIP start attempts per IP per window (an IPv6 client counts by its /64; at most 10,000 clients are tracked, oldest dropped first) |
+| `PUBLIC_WHIP_RATE_LIMIT_MAX` | `5` | Public WHIP start attempts per IP per window, and as many short test streams of the OBS setup (an IPv6 client counts by its /64; at most 10,000 clients are tracked, oldest dropped first) |
 | `PUBLIC_WHIP_MAX_PENDING_STARTS` | `2` | Global cap on concurrent public WHIP startups before SDP/media allocation |
 | `WHIP_HTTP_PORT` | `3001` | HTTP port for WHIP endpoint |
 | `WHIP_BIND_HOST` | `127.0.0.1` | Bind address for the plaintext OBS-compatible WHIP endpoint |
@@ -382,6 +383,8 @@ Copy `.env.example` to `.env` and edit as needed. Key options:
 | `WHEP_MAX_GLOBAL_SESSIONS` | `30` | Max concurrent WHEP sessions across the server |
 
 A WHEP player decodes only the payload type numbers of its own offer. When a player numbers the room's codecs differently from the server's media router (Chromium and Firefox both do), the server serves it from a router made for that numbering, with the room's media piped into it over loopback UDP (a port pair on `127.0.0.1` from 49152-65535, not from the RTC range). Players that number codecs alike, such as all Chromium-based browsers, share that router; it closes with its last player. A room serves at most 4 such numberings at once and the server 16; another player then gets HTTP 503.
+
+Browsers also number the RTP header extensions their own way, and the media engine cannot send with other numbers than its own. So a browser playing over WHEP sends no bandwidth feedback, and its quality is not lowered on a slow connection. Lost packets are sent again. Viewers on a connection slower than the room's bitrate should use the Nextra viewer page.
 
 ### TURN / AV1
 
@@ -437,6 +440,7 @@ Notes:
 | `ALLOW_INSECURE_TRUSTED_LAN_RELAY` | `false` | Permit plaintext Socket.IO relay bytes only on `TRUSTED_LAN_CIDRS`; WebRTC DTLS does not protect relay payloads |
 | `METRICS_TOKEN` | - | Bearer capability for `/metrics` when OpenMetrics is enabled |
 | `ENABLE_OPENMETRICS` | `false` | Enable token-gated Prometheus/OpenMetrics output at `/metrics`; requires `METRICS_TOKEN` |
+| `METRICS_PORT` | - | Port of an internal listener, on every interface, that answers `GET /metrics` with `Authorization: Bearer <METRICS_TOKEN>` and nothing else; the main port then no longer serves `/metrics`. Off unless set. Needs `ENABLE_OPENMETRICS=true` and a `METRICS_TOKEN` of at least 32 high-entropy characters |
 | `LOG_LEVEL` | `info` | Minimum server log level: `debug`, `info`, `warn`, or `error` |
 | `LOG_FORMAT` | text | Set to `json` for structured JSON logs with HTTP request correlation fields |
 | `MEDIA_DEBUG_LOGS` | `false` | Verbose media-pipeline logging; keep off during normal streams |

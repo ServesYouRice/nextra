@@ -378,6 +378,9 @@ const config = {
     EXTERNAL_SUPERVISOR: parseBoolEnv(process.env.EXTERNAL_SUPERVISOR, false),
     METRICS_BROADCAST_INTERVAL_MS: parseIntEnv(process.env.METRICS_BROADCAST_INTERVAL_MS, 5000),
     METRICS_TOKEN: (process.env.METRICS_TOKEN || '').trim(),
+    // Port of an internal listener that answers GET /metrics and nothing else (lib/internalListener.js). With it set
+    // the main port no longer serves /metrics. Off unless METRICS_PORT is set.
+    METRICS_PORT: parseOptionalPortEnv(process.env.METRICS_PORT),
     OPERATOR_TOKEN: (process.env.OPERATOR_TOKEN || '').trim(),
     TRUSTED_LAN_CIDRS: (process.env.TRUSTED_LAN_CIDRS || '').trim(),
     // Extra names the operator opens Nextra under on this machine or a trusted LAN (comma-separated host names, no
@@ -471,6 +474,22 @@ function validateConfig(value) {
         }
         if (value.PEERS_TOKEN.length < 32) {
             throw new Error('Invalid PEERS_TOKEN: PEERS_PORT requires a token of at least 32 high-entropy characters.');
+        }
+    }
+    if (value.METRICS_PORT !== null) {
+        if (!Number.isInteger(value.METRICS_PORT) || value.METRICS_PORT < 1 || value.METRICS_PORT > 65535) {
+            throw new Error(`Invalid METRICS_PORT: expected a whole number from 1 to 65535, received ${value.METRICS_PORT}.`);
+        }
+        for (const other of ['PORT', 'PEERS_PORT']) {
+            if (value.METRICS_PORT === value[other]) {
+                throw new Error(`Invalid METRICS_PORT: it must differ from ${other} (${value[other]}).`);
+            }
+        }
+        if (!value.ENABLE_OPENMETRICS) {
+            throw new Error('Invalid METRICS_PORT: set ENABLE_OPENMETRICS=true as well, or leave METRICS_PORT out.');
+        }
+        if (value.METRICS_TOKEN.length < 32) {
+            throw new Error('Invalid METRICS_TOKEN: METRICS_PORT requires a token of at least 32 high-entropy characters.');
         }
     }
     if (value.ALLOW_INSECURE_TRUSTED_LAN_RELAY && !value.TRUSTED_LAN_CIDRS) {

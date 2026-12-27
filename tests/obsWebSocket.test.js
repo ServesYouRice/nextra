@@ -2244,20 +2244,22 @@ test('a setup that fails after it stopped a healthy live stream puts the previou
     }
 });
 
-// Refuses the first GetStreamStatus a setup sends, as an OBS that cannot read
-// its stream output at that moment would, and answers the later ones.
-function refuseFirstStreamStatus(WebSocketImpl) {
-    let refused = false;
-    return class FirstStatusRefusedSocket extends WebSocketImpl {
-        send(payload) {
-            const message = JSON.parse(payload);
-            if (!refused && message.op === 6 && message.d.requestType === 'GetStreamStatus') {
-                refused = true;
-                queueMicrotask(() => this.respond(message.d, {}, { result: false, comment: 'not ready' }));
-                return;
+// Refuses the first `count` GetStreamStatus requests a setup sends, as an OBS
+// that cannot read its stream output at that moment would, and answers the rest.
+function refuseStreamStatus(count) {
+    return (WebSocketImpl) => {
+        let refused = 0;
+        return class StatusRefusedSocket extends WebSocketImpl {
+            send(payload) {
+                const message = JSON.parse(payload);
+                if (refused < count && message.op === 6 && message.d.requestType === 'GetStreamStatus') {
+                    refused += 1;
+                    queueMicrotask(() => this.respond(message.d, {}, { result: false, comment: 'not ready' }));
+                    return;
+                }
+                super.send(payload);
             }
-            super.send(payload);
-        }
+        };
     };
 }
 
@@ -2280,19 +2282,109 @@ test('a setup that fails after it stopped a stream OBS did not report as live le
         assert.deepEqual(fromPartial.obs.status, { outputActive: false, outputReconnecting: false }, `${failure.name}, partial status`);
         assert.match(fromPartial.result.message, /OBS did not report whether the stream it had when the setup began was live, so that stream was left stopped\./, failure.name);
         assert.doesNotMatch(fromPartial.result.message, /started again/, failure.name);
-
-        // The first status cannot be read, while OBS is in fact live. The setup
-        // stops nothing itself; the encoder reset's test stream (which the fake
-        // OBS accepts on a running output, where OBS refuses it) is stopped as
-        // always, and the rollback starts nothing.
-        const live = { outputActive: true, outputReconnecting: false };
-        const unreadable = await failAfterTestStream(failure, live, refuseFirstStreamStatus);
-        assert.equal(unreadable.result.success, false, failure.name);
-        assert.deepEqual(unreadable.obs.order, failure.order, `${failure.name}, unreadable status`);
-        assert.deepEqual(unreadable.observed.starts, [ROOM_PROBE_URL], `${failure.name}, unreadable status`);
-        assert.deepEqual(unreadable.obs.status, { outputActive: false, outputReconnecting: false }, `${failure.name}, unreadable status`);
-        assert.doesNotMatch(unreadable.result.message, /started again/, failure.name);
     }
+});
+
+test('a live stream whose status OBS first refuses to give is found on a later try, stopped, and started again by a failed setup', async () => {
+    const [failure] = failuresAfterTestStream;
+    const live = { outputActive: true, outputReconnecting: false };
+    const { obs, observed, result } = await failAfterTestStream(failure, live, refuseStreamStatus(2));
+    assert.equal(result.success, false);
+    // As for a live stream read at once: no test stream, and the start at the end.
+    assert.deepEqual(obs.order, ['StopStream', ...failure.order.slice(3), 'StartStream']);
+    assert.deepEqual(observed.starts, ['http://old.example/whip']);
+    assert.match(result.message, /The stream OBS was running when the setup began was started again\./);
+});
+
+test('a stream status OBS never gives ends the setup before anything changed, with the stream still running', async () => {
+    const live = { outputActive: true, outputReconnecting: false };
+    const { obs, observed, result } = await failAfterTestStream(failuresAfterTestStream[0], live, refuseStreamStatus(Infinity));
+    assert.equal(result.success, false);
+    assert.match(result.message, /^OBS did not say whether it is streaming, so nothing was changed in it\./);
+    assert.deepEqual(obs.order, []);
+    assert.deepEqual(observed.serviceWrites, []);
+    assert.equal(obs.status.outputActive, true);
+});
+
+// Leaves the first StopStream unanswered; `carriedOut` says whether OBS stops
+// the stream all the same. `silent` leaves every later request unanswered too.
+function unansweredStop({ carriedOut, silent = false }) {
+    return (WebSocketImpl) => {
+        let seen = false;
+        return class UnansweredStopSocket extends WebSocketImpl {
+            send(payload) {
+                const message = JSON.parse(payload);
+                if (seen && silent) return;
+                if (seen || message.op !== 6 || message.d.requestType !== 'StopStream') {
+                    super.send(payload);
+                    return;
+                }
+                seen = true;
+                if (!carriedOut) return;
+                const respond = this.respond;
+                this.respond = () => {};
+                super.send(payload);
+                setTimeout(() => { this.respond = respond; }, 1);
+            }
+        };
+    };
+}
+
+async function failWithUnansweredStop(options) {
+    const [failure] = failuresAfterTestStream;
+    const live = { outputActive: true, outputReconnecting: false };
+    const { obs, observed, result } = await failAfterTestStream(
+        { ...failure, setup: { ...failure.setup, connectionOptions: { requestTimeoutMs: 40 } } }, live, unansweredStop(options),
+    );
+    assert.equal(result.success, false);
+    return { failure, obs, observed, result };
+}
+
+test('a stop of the live stream that OBS carries out but does not answer is taken as done, and a failed setup starts the stream again', async () => {
+    const { failure, obs, observed, result } = await failWithUnansweredStop({ carriedOut: true });
+    assert.match(result.message, failure.message);
+    assert.deepEqual(obs.order, ['StopStream', ...failure.order.slice(3), 'StartStream']);
+    assert.deepEqual(observed.starts, ['http://old.example/whip']);
+    assert.equal(obs.status.outputActive, true);
+    assert.match(result.message, /The stream OBS was running when the setup began was started again\./);
+});
+
+test('a stop of the live stream that OBS neither answers nor confirms ends the setup and is reported', async () => {
+    const running = await failWithUnansweredStop({ carriedOut: false });
+    assert.match(running.result.message, /still streaming to a previous target and could not be stopped: OBS request StopStream timed out after 40ms\. OBS may still carry out the stop\./);
+    assert.deepEqual(running.observed.serviceWrites, []);
+
+    const unknown = await failWithUnansweredStop({ carriedOut: false, silent: true });
+    assert.match(unknown.result.message, /OBS request StopStream timed out after 40ms\. Whether the stream OBS was running stopped is not known: check it in OBS\./);
+    assert.deepEqual(unknown.observed.serviceWrites, []);
+});
+
+test('a teardown stop OBS does not answer is sent once more, and reported when that gets no answer either', async () => {
+    const { stopObsStream } = await obsWebSocketModule;
+    for (const [answered, expected] of [
+        [2, { success: true, message: 'OBS streaming stopped.' }],
+        [Infinity, {
+            success: false,
+            unconfirmed: true,
+            message: 'OBS did not confirm that it stopped streaming. Check OBS, and press Stop Streaming there if it still runs.',
+        }],
+    ]) {
+        let stops = 0;
+        const WebSocketImpl = fakeObsWebSocket((ws, request) => {
+            assert.equal(request.requestType, 'StopStream');
+            stops += 1;
+            if (stops >= answered) queueMicrotask(() => ws.respond(request));
+        });
+        const result = await stopObsStream({ connectionOptions: connectionOptions(WebSocketImpl, { requestTimeoutMs: 20 }) });
+        assert.deepEqual(result, expected);
+        assert.equal(stops, 2);
+    }
+
+    // An OBS that is closed is not streaming: nothing to report.
+    class ClosedObs { constructor() { queueMicrotask(() => this.onerror?.()); } close() {} }
+    const closed = await stopObsStream({ connectionOptions: connectionOptions(ClosedObs) });
+    assert.equal(closed.success, false);
+    assert.equal(closed.unconfirmed, undefined);
 });
 
 // A setup that fails after the encoder settings file was written. The first

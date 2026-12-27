@@ -37,6 +37,7 @@ import {
     RELAY_MP4_MIME_TYPE,
     RELAY_RECORDER_RESTART_BUDGET,
     createRelayRecorderRestartBudget,
+    decideRelayRecorderAction,
     lowerRelayBitrate,
     raiseRelayBitrate,
     selectRelayRecorderFormat,
@@ -621,6 +622,9 @@ export default function HostView() {
     const [relayVideoBitsPerSecond, setRelayVideoBitsPerSecond] = useState(45_000_000);
     const [relayMaxChunkSize, setRelayMaxChunkSize] = useState(4 * 1024 * 1024);
     const [relayViewerCount, setRelayViewerCount] = useState(0);
+    // Which relay audience the server counts now: a new number each time the first
+    // relay viewer comes after there was none.
+    const [relayAudience, setRelayAudience] = useState(0);
     const [error, setError] = useState('');
     const [preflightWarnings, setPreflightWarnings] = useState([]);
     const [diagnosticDownloading, setDiagnosticDownloading] = useState(false);
@@ -705,14 +709,18 @@ export default function HostView() {
     const isSharingRef = useRef(false);
     const releaseNavGuardRef = useRef(null);
     const hostUnmountTimerRef = useRef(null);
-    const prevRelayViewerCountRef = useRef(0);
     const relayGenerationRef = useRef(0);
     const relayRestartBudgetRef = useRef(null);
     if (relayRestartBudgetRef.current === null) {
         relayRestartBudgetRef.current = createRelayRecorderRestartBudget();
     }
+    // Waits for the restart budget to have room again.
+    const relayRestartTimerRef = useRef(null);
+    // The settings the relay recorder effect saw last.
+    const relayRecorderSettingsRef = useRef([]);
     const obsPasswordRef = useRef('');
     const obsControlChannelRef = useRef(null);
+    const obsAutoStatusRef = useRef('');
     const startButtonRef = useRef(null);
     // One per socket, so a start left pending by an unmounted host view still
     // orders its room request and compensation before the next view's start.
@@ -746,9 +754,6 @@ export default function HostView() {
         Math.min(relayFlushIntervalMs, Math.floor(relayFlushThresholdMs / 2)),
     );
     const obsAv1Mode = ingestMode === 'obs' && obsTryAv1;
-    const hasRemoteShareLink = !!shareBaseUrl && !isLikelyLocalOrigin(shareBaseUrl);
-    const effectiveTurnAvailability = obsAv1Mode ? roomHasTurnServer : hasTurnServer;
-    const shouldPrewarmRelay = ingestMode !== 'obs' && hasRemoteShareLink && !effectiveTurnAvailability;
     const byokTurnSessionHint = 'Keeps TURN credentials in session storage so they survive reloads and are cleared when the tab or window closes.';
     const resumeModeLockHint = 'Locked while the recovered room waits for Resume Sharing: it keeps the ingest mode it was created with.';
     const buildWhipBroadcastUrl = useCallback((code) => buildWhipUrl(code, {
@@ -817,6 +822,14 @@ export default function HostView() {
         persistObsPassword(obsPassword);
     }, [obsPassword]);
 
+    // The stop on a connection of its own. When OBS is there but does not
+    // confirm it, the host is told, unless they are sharing again by then.
+    const stopObsOnFreshConnection = useCallback(async (password) => {
+        const result = await stopObsStream({ password });
+        if (result.unconfirmed && startGuardRef.current.activeOperation === null) setError(result.message);
+        return result;
+    }, []);
+
     // Every teardown path routes through here so OBS is never left streaming at
     // a room that is gone. `token` names the session being torn down (its start
     // operation, or null for a reclaimed room that has none). The stop runs in
@@ -852,9 +865,9 @@ export default function HostView() {
             isCurrent: (session) => guard.isCurrent(session),
             // A channel that opened and later lost OBS answers false; the
             // stop then goes out on a fresh connection.
-            stop: () => stopObsThroughChannel(channel, () => stopObsStream({ password })),
+            stop: () => stopObsThroughChannel(channel, () => stopObsOnFreshConnection(password)),
         }).finally(() => channel?.close());
-    }, []);
+    }, [stopObsOnFreshConnection]);
 
     // Start Sharing and Retry Auto-Configure configure OBS through here: in the
     // page's OBS queue, after anything sent to OBS before, for the session
@@ -877,10 +890,10 @@ export default function HostView() {
             }),
             shouldCompensate: (result) => guard.staleReason(token) !== RELOAD_PRESERVE
                 && (options.autoStart === true || result?.success === true),
-            stop: () => stopObsStream({ password: options.password }),
+            stop: () => stopObsOnFreshConnection(options.password),
             onStart: () => setObsAutoMessage(OBS_CONNECTING_MESSAGE),
         });
-    }, []);
+    }, [stopObsOnFreshConnection]);
 
     // The one place a control channel is opened, by the start and by Retry
     // Auto-Configure. An operation that is no longer current opens none and
@@ -912,10 +925,11 @@ export default function HostView() {
         reloadRecoveryEnabledRef.current = reloadRecoveryEnabled;
         ingestModeRef.current = ingestMode;
         isSharingRef.current = isSharing;
+        obsAutoStatusRef.current = obsAutoStatus;
         if (isSharing && reloadRecoveryEnabled && roomCode && hostToken) {
             persistHostRecoverySession({ code: roomCode, hostToken, ingestMode });
         }
-    }, [roomCode, hostToken, ingestMode, isSharing, reloadRecoveryEnabled]);
+    }, [roomCode, hostToken, ingestMode, isSharing, reloadRecoveryEnabled, obsAutoStatus]);
 
     useEffect(() => {
         if (!saveByokTurnForSession) {
@@ -1170,8 +1184,17 @@ export default function HostView() {
             const decision = relayRestartBudgetRef.current.request();
             if (decision === 'exhausted') {
                 console.warn(
-                    `[Nextra-Host] Relay recorder restart budget exhausted (${RELAY_RECORDER_RESTART_BUDGET.max} in ${RELAY_RECORDER_RESTART_BUDGET.windowMs / 1000} s); not restarting it again until relay viewers change or sharing restarts.`,
+                    `[Nextra-Host] Relay recorder restart budget exhausted (${RELAY_RECORDER_RESTART_BUDGET.max} in ${RELAY_RECORDER_RESTART_BUDGET.windowMs / 1000} s); the next try is when that time is over.`,
                 );
+            }
+            if (decision !== 'restart' && relayRestartTimerRef.current === null) {
+                relayRestartTimerRef.current = setTimeout(() => {
+                    relayRestartTimerRef.current = null;
+                    // Relay viewers changing may have started one meanwhile.
+                    if (mediaRecorderRef.current) return;
+                    if (relayRestartBudgetRef.current.request() !== 'restart') return;
+                    setRelayRecorderRestartToken((token) => token + 1);
+                }, relayRestartBudgetRef.current.retryInMs());
             }
             if (decision !== 'restart') return;
             setRelayRecorderRestartToken((token) => token + 1);
@@ -1291,12 +1314,12 @@ export default function HostView() {
     // which forgets the room. A stop made while the socket is down goes out on
     // the next connection, which the server does not know as the room's host,
     // so it names the room, its host token and this page's connections
-    // (hostStoppedPayload). A start's compensating stop (createStartAttempt)
-    // stays bare: it acts on the socket's own room.
-    const sendHostStopped = useCallback(() => {
+    // (hostStoppedPayload). A start that was overtaken stops the room it created
+    // itself, which this page may hold no longer or not yet: it passes `room`.
+    const sendHostStopped = useCallback((room) => {
         const payload = hostStoppedPayload({
-            code: roomCodeRef.current,
-            hostToken: hostTokenRef.current,
+            code: room ? room.code : roomCodeRef.current,
+            hostToken: room ? room.hostToken : hostTokenRef.current,
             socketIds: socketIdsRef.current,
         });
         if (payload) socket.emit('host-stopped', payload);
@@ -1310,6 +1333,15 @@ export default function HostView() {
         const token = guard.activeOperation;
         guard.invalidate(reason);
         return token;
+    }, []);
+
+    // An operation for a session that has its room already: no room request
+    // follows, so a later start has none to wait for.
+    const beginSessionOperation = useCallback(() => {
+        const guard = startGuardRef.current;
+        const op = guard.begin();
+        guard.settleRoom(op);
+        return op;
     }, []);
 
     const terminateHostSession = useCallback((reason, { ingestMode: storedIngestMode } = {}) => {
@@ -1388,7 +1420,17 @@ export default function HostView() {
             // handler must not destroy a room reload recovery will reclaim.
             pageHidingRef.current = true;
         };
-        const onPageShow = () => { pageHidingRef.current = false; };
+        const onPageShow = () => {
+            pageHidingRef.current = false;
+            // The browser can bring this page back as it was (its back/forward
+            // cache). The pagehide that kept the room ended the start operation,
+            // so an OBS setup that was running then reports to nobody and would
+            // show as running for good. Offer Retry instead.
+            if (obsAutoStatusRef.current === 'configuring' && startGuard.activeOperation === null) {
+                setObsAutoStatus('error');
+                setObsAutoMessage('The page was left while OBS was being set up. Retry the OBS setup.');
+            }
+        };
         window.addEventListener('beforeunload', confirmUnload);
         window.addEventListener('pagehide', closeHostSession);
         window.addEventListener('pageshow', onPageShow);
@@ -1605,16 +1647,16 @@ export default function HostView() {
     }, [socket, roomCode]);
 
     useEffect(() => {
-        if (!isSharing) return undefined;
-
-        const onRelayDemandChanged = ({ count } = {}) => {
-            const nextCount = Math.max(0, Number(count) || 0);
-            setRelayViewerCount(nextCount);
+        // Also before isSharing: a waiting viewer can ask for the relay as soon as
+        // the host's video exists, while the start is still finishing.
+        const onRelayDemandChanged = ({ count, audience } = {}) => {
+            setRelayViewerCount(Math.max(0, Number(count) || 0));
+            setRelayAudience(Number(audience) || 0);
         };
 
         socket.on('relay-demand-changed', onRelayDemandChanged);
         return () => socket.off('relay-demand-changed', onRelayDemandChanged);
-    }, [socket, isSharing]);
+    }, [socket]);
 
     // Drop fast on congestion; the recorder restarts at the new bitrate through
     // the parameter-change effect below.
@@ -1689,56 +1731,48 @@ export default function HostView() {
         void applyQualityProfileToLiveStream(qualityProfile, frameRate);
     }, [isSharing, qualityProfile, frameRate, applyQualityProfileToLiveStream]);
 
-    // Keep one recorder generation alive while relay is needed. The server caches
+    // Record for the relay only while a relay viewer is there, and keep that one
+    // recorder generation alive for all of them. The server caches
     // initialization/media for late joiners, so viewer churn does not restart the
     // encoder or disrupt viewers already watching. A recorder that errors or stops
     // by itself bumps relayRecorderRestartToken, which runs this effect again with
-    // no recorder, so it starts a new one.
+    // no recorder, so it starts a new one. New recording settings (quality tier,
+    // fps, flush interval, bitrate, format) restart a running recorder once.
     useEffect(() => {
         if (!isSharing) {
-            prevRelayViewerCountRef.current = 0;
             relayRestartBudgetRef.current.reset();
+            clearTimeout(relayRestartTimerRef.current);
+            relayRestartTimerRef.current = null;
             return;
         }
 
-        const previousRelayViewerCount = prevRelayViewerCountRef.current;
-        prevRelayViewerCountRef.current = relayViewerCount;
+        // startRelayRecorder is a new function whenever a setting it records with changes.
+        const settings = [qualityProfile, frameRate, startRelayRecorder, relayAudience];
+        const settingsChanged = settings.some((value, i) => value !== relayRecorderSettingsRef.current[i]);
+        relayRecorderSettingsRef.current = settings;
 
-        if (relayViewerCount > 0 || shouldPrewarmRelay) {
-            if (relayViewerCount > 0 && previousRelayViewerCount === 0 && mediaRecorderRef.current) {
-                stopRelayRecorder();
-                startRelayRecorder();
-            } else if (!mediaRecorderRef.current) {
-                startRelayRecorder();
-            }
-        } else {
-            stopRelayRecorder();
-        }
+        const action = decideRelayRecorderAction({
+            relayViewerCount,
+            running: !!mediaRecorderRef.current,
+            settingsChanged,
+        });
+        if (action === 'stop' || action === 'restart') stopRelayRecorder();
+        if (action === 'start' || action === 'restart') startRelayRecorder();
     }, [
         isSharing,
         relayViewerCount,
-        shouldPrewarmRelay,
+        relayAudience,
         relayRecorderRestartToken,
+        qualityProfile,
+        frameRate,
         startRelayRecorder,
         stopRelayRecorder,
     ]);
 
-    // Recorder parameter changes (quality tier, fps, flush interval, bitrate)
-    // need a restart with the new settings — but only if it is already running;
-    // the membership effect above owns starting it.
-    useEffect(() => {
-        if (!isSharing || !mediaRecorderRef.current) return;
-        stopRelayRecorder();
-        startRelayRecorder();
-    }, [
-        isSharing,
-        qualityProfile,
-        frameRate,
-        relayFlushIntervalMs,
-        effectiveRelayBitsPerSecond,
-        startRelayRecorder,
-        stopRelayRecorder,
-    ]);
+    useEffect(() => () => {
+        clearTimeout(relayRestartTimerRef.current);
+        relayRestartTimerRef.current = null;
+    }, []);
 
     const handleStartSharing = useCallback(async () => {
         // A reclaimed room keeps the ingest mode it was created with, and
@@ -1764,7 +1798,7 @@ export default function HostView() {
         // itself (runObsConfigure).
         const guard = startGuardRef.current;
         const attempt = createStartAttempt(guard, {
-            emitHostStopped: () => socket.emit('host-stopped'),
+            emitHostStopped: sendHostStopped,
             escalate: (message) => console.error(`[Nextra-Host] ${message}`),
         });
         const { op } = attempt;
@@ -1909,10 +1943,15 @@ export default function HostView() {
             setRoomCode(code);
             setHostToken(hostToken || '');
             hostTokenRef.current = hostToken || null;
+            // Now, not with the next render: a failure before that ends this room.
+            roomCodeRef.current = code;
             setObsVideoCodec(createdObsVideoCodec || null);
             setRoomHasTurnServer(!!createdRoomHasTurnServer);
             resumeRoomRef.current = null;
             setResumePending(false);
+            // Not at the end of the start: relay viewers of this room count from now
+            // on, and a resumed room can have some already.
+            if (!resumedRoom) setRelayViewerCount(0);
 
             phase = START_PHASES.MEDIA;
             if (ingestMode !== 'obs') {
@@ -1993,7 +2032,6 @@ export default function HostView() {
                 }
             }
 
-            setRelayViewerCount(0);
             setIsSharing(true);
             setStatus('streaming');
 
@@ -2631,7 +2669,11 @@ export default function HostView() {
                                                 // or the page going away end it while the retry
                                                 // runs, and its result then belongs to no session
                                                 // (the queued configure stops OBS for it).
-                                                const retryOp = startGuardRef.current.activeOperation;
+                                                // A page the browser brought back has a room
+                                                // and no operation; the retry begins one, so
+                                                // that its result belongs to this session.
+                                                const retryOp = startGuardRef.current.activeOperation
+                                                    ?? beginSessionOperation();
                                                 runObsConfigure(retryOp, retryOpts).then(({ stale, result }) => {
                                                     if (stale || !startGuardRef.current.isCurrent(retryOp)) return;
                                                     setObsAutoStatus(result.success ? 'success' : 'error');
